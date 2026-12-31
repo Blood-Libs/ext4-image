@@ -1,0 +1,270 @@
+/// Zero-allocation ext4/ext3/ext2 Directory Block checksum verification and
+/// zero-copy `DirEntryIter` / `DirEntryView` over extent trees or legacy block maps.
+namespace ext4_image
+
+/// Directory entry `file_type` marker identifying the 12-byte `ext4_dir_entry_tail` checksum block.
+pub const DIR_FILETYPE_CHECKSUM: u8 = 0xDEu8
+
+/// Fixed byte length of `ext4_dir_entry_tail` at the end of checksummed leaf directory blocks.
+pub const DIR_TAIL_LEN: u64 = 12u64
+
+/// Fixed byte length of the `ext4_dir_entry_2` header before the variable-length name.
+pub const DIR_ENTRY_HEADER_LEN: u64 = 8u64
+
+// ---------------------------------------------------------------------------
+// Directory Block Checksum Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the `METADATA_CSUM` CRC32C for a leaf directory block (`block[0..block_size - 12]`).
+pub fn compute_dir_leaf_checksum(checksum_base_state: u32, block: [u8]) -> u32 {
+    let tail_off: u64 = block.len() - DIR_TAIL_LEN
+    crc32c_raw(checksum_base_state, block[0u64..tail_off])
+}
+
+/// Verify the `METADATA_CSUM` CRC32C of a directory block (leaf tail `0xDE`, HTree root, or HTree internal).
+pub fn verify_dir_block_checksum(
+    sb: Superblock,
+    dir_inode: InodeView,
+    block: [u8],
+    is_first_block: bool,
+) -> () fails { Ext4Error } {
+    if !sb.has_metadata_csum() {
+        return ()
+    }
+    let bs: u64 = block.len()
+    if bs < DIR_TAIL_LEN {
+        fail .InvalidDirEntry { inode: dir_inode.inode_num, offset: 0u64 }
+    }
+    let stored: u32 = std.bytes.load_u32_le(block, bs - 4u64)
+
+    // Determine whether this block is an HTree internal/root node or a leaf directory block.
+    let is_htree_root: bool = dir_inode.has_htree() && is_first_block
+    let is_htree_internal: bool = if dir_inode.has_htree() && !is_first_block {
+        let first_rec_len: u16 = std.bytes.load_u16_le(block, 4u64)
+        first_rec_len.to_u64() == bs
+    } else {
+        false
+    }
+
+    if !is_htree_root && !is_htree_internal {
+        let actual: u32 = compute_dir_leaf_checksum(dir_inode.checksum_base_state, block)
+        if actual != stored {
+            fail .BadDirBlockChecksum { inode: dir_inode.inode_num, expected: stored, actual }
+        }
+        return ()
+    }
+
+    // HTree root (limit at 0x20, count at 0x22) or internal node (limit at 0x08, count at 0x0A).
+    let tail_off: u64 = bs - 8u64
+    let limit_off: u64 = if is_htree_root { 0x20u64 } else { 0x08u64 }
+    let count: u64 = std.bytes.load_u16_le(block, limit_off + 2u64).to_u64()
+    let num_bytes: u64 = limit_off + (count * 8u64)
+    if num_bytes > tail_off {
+        fail .InvalidDirEntry { inode: dir_inode.inode_num, offset: limit_off }
+    }
+    let c: Crc32c = Crc32c.with_seed(dir_inode.checksum_base_state)
+    c.update(block[0u64..num_bytes])
+    c.update_u32_le(std.bytes.load_u32_le(block, tail_off))
+    c.update_u32_le(0u32)
+    let actual: u32 = c.finalize()
+    if actual != stored {
+        fail .BadDirBlockChecksum { inode: dir_inode.inode_num, expected: stored, actual }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DirEntryView & DirEntryIter
+// ---------------------------------------------------------------------------
+
+/// Zero-copy directory entry view whose `name` borrows directly from the ext4 image slice.
+@derive(Copy, Eq)
+pub struct DirEntryView {
+    /// Target inode number (guaranteed `!= 0`).
+    pub inode: u32
+    /// On-disk record length (`>= 8`).
+    pub rec_len: u16
+    /// Byte length of `name` (`1..=255`).
+    pub name_len: u8
+    /// Raw on-disk `file_type` byte (`1..=7` when `INCOMPAT_FILETYPE` is set).
+    pub file_type_raw: u8
+    /// Decoded `FileType`.
+    pub file_type: FileType
+    /// Byte offset of `name` inside the backing ext4 image.
+    pub name_offset: u64
+    /// Zero-copy entry name bytes (guaranteed non-empty, no NUL, no `'/'`).
+    pub name: [u8]
+}
+
+/// Returns `true` if the entry name is `"."` or `".."`.
+@inline(always)
+pub fn DirEntryView.is_dot_or_dotdot(e: DirEntryView) -> bool {
+    let n: u64 = e.name.len()
+    if n == 1u64 && e.name[0u64] == 0x2Eu8 {
+        return true
+    }
+    n == 2u64 && e.name[0u64] == 0x2Eu8 && e.name[1u64] == 0x2Eu8
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over every valid directory entry in a directory inode.
+///
+/// Automatically traverses multi-block directories via extent trees or legacy block maps,
+/// verifies `METADATA_CSUM` directory block checksums once per block, and skips unused
+/// (`inode == 0`) and checksum tail (`file_type == 0xDE`, `inode == 0`) entries.
+@derive(Copy)
+pub struct DirEntryIter {
+    priv sb: Superblock
+    priv image: [u8]
+    priv dir_inode: InodeView
+    priv total_blocks: u32
+    priv logical_block: u32
+    priv run_phys_block: u64
+    priv run_remaining: u32
+    priv cur_block_start: u64
+    priv has_block: bool
+    priv offset_in_block: u64
+    priv is_first_block: bool
+    priv done: bool
+}
+
+/// Create a zero-allocation `DirEntryIter` over directory inode `dir_inode`.
+pub fn DirEntryIter.new(
+    sb: Superblock,
+    image: [u8],
+    dir_inode: InodeView,
+) -> DirEntryIter from { image } fails { Ext4Error } {
+    if !dir_inode.file_type.is_dir() {
+        fail .NotADirectory
+    }
+    if dir_inode.is_encrypted() {
+        fail .Encrypted { inode: dir_inode.inode_num }
+    }
+    if dir_inode.has_inline_data() {
+        fail .InlineDataUnsupported { inode: dir_inode.inode_num }
+    }
+    let total_blocks: u32 = dir_inode.file_blocks_count(sb.block_size)?
+    DirEntryIter {
+        sb,
+        image,
+        dir_inode,
+        total_blocks,
+        logical_block: 0u32,
+        run_phys_block: 0u64,
+        run_remaining: 0u32,
+        cur_block_start: 0u64,
+        has_block: false,
+        offset_in_block: 0u64,
+        is_first_block: true,
+        done: total_blocks == 0u32,
+    }
+}
+
+/// Advance to the next real (`inode != 0`) directory entry, returning `.None` at EOF.
+pub fn DirEntryIter.next(mut it: DirEntryIter) -> Option<DirEntryView> from { it } fails { Ext4Error } {
+    if it.done {
+        return .None
+    }
+    let bs: u64 = it.sb.block_size.to_u64()
+    let has_ft: bool = it.sb.has_filetype()
+
+    loop {
+        if !it.has_block {
+            if it.logical_block >= it.total_blocks {
+                it.done = true
+                return .None
+            }
+            let phys: u64 = if it.run_remaining > 0u32 {
+                let p: u64 = it.run_phys_block
+                it.run_phys_block += 1u64
+                it.run_remaining -= 1u32
+                p
+            } else {
+                let mapping: BlockMapping = map_file_block(it.sb, it.image, it.dir_inode, it.logical_block)?
+                match mapping {
+                    .Mapped { phys_block, count } => {
+                        if count > 1u32 {
+                            it.run_phys_block = phys_block + 1u64
+                            it.run_remaining = count - 1u32
+                        }
+                        phys_block
+                    }
+                    .Hole { .. } | .Unwritten { .. } => {
+                        fail .BlockOutOfBounds { block: 0u64 }
+                    }
+                }
+            }
+            let bstart: u64 = validate_fs_block(it.sb, it.image, phys)?
+            let blk: [u8] = it.image[bstart..bstart + bs]
+            verify_dir_block_checksum(it.sb, it.dir_inode, blk, it.is_first_block)?
+            it.cur_block_start = bstart
+            it.offset_in_block = 0u64
+            it.has_block = true
+        }
+
+        if it.offset_in_block >= bs {
+            it.has_block = false
+            it.is_first_block = false
+            it.logical_block += 1u32
+            continue
+        }
+
+        let off: u64 = it.offset_in_block
+        if bs - off < DIR_ENTRY_HEADER_LEN {
+            fail .InvalidDirEntry { inode: it.dir_inode.inode_num, offset: off }
+        }
+        let abs_off: u64 = it.cur_block_start + off
+        let entry_inode: u32 = std.bytes.load_u32_le(it.image, abs_off)
+        let rec_len: u16 = std.bytes.load_u16_le(it.image, abs_off + 4u64)
+        let rec_len_u64: u64 = rec_len.to_u64()
+        if rec_len_u64 < DIR_ENTRY_HEADER_LEN || rec_len_u64 > bs - off {
+            fail .InvalidDirEntry { inode: it.dir_inode.inode_num, offset: off }
+        }
+
+        // Advance cursor before inspecting entry so forward progress is guaranteed.
+        it.offset_in_block = off + rec_len_u64
+
+        // Skip unused / deleted slots and `0xDE` checksum tail entries (`inode == 0`).
+        if entry_inode == 0u32 {
+            continue
+        }
+
+        let name_len: u8 = it.image[abs_off + 6u64]
+        let ft_raw: u8 = it.image[abs_off + 7u64]
+        let name_len_u64: u64 = name_len.to_u64()
+        if name_len_u64 == 0u64 || DIR_ENTRY_HEADER_LEN + name_len_u64 > rec_len_u64 {
+            fail .InvalidDirEntryName { inode: it.dir_inode.inode_num }
+        }
+
+        let name_start: u64 = abs_off + DIR_ENTRY_HEADER_LEN
+        let name_end: u64 = name_start + name_len_u64
+        let name: [u8] = it.image[name_start..name_end]
+
+        // Validate entry name contains no NUL byte and no path separator '/'.
+        let ni: u64 = 0u64
+        while ni < name_len_u64 {
+            let ch: u8 = name[ni]
+            if ch == 0u8 || ch == 0x2Fu8 {
+                fail .InvalidDirEntryName { inode: it.dir_inode.inode_num }
+            }
+            ni += 1u64
+        }
+
+        let file_type: FileType = if has_ft {
+            let .Some(ft) = FileType.from_dir_entry(ft_raw) else {
+                fail .InvalidDirEntryFileType { inode: it.dir_inode.inode_num, raw: ft_raw }
+            }
+            ft
+        } else {
+            .Unknown
+        }
+
+        return .Some(DirEntryView {
+            inode: entry_inode,
+            rec_len,
+            name_len,
+            file_type_raw: ft_raw,
+            file_type,
+            name_offset: name_start,
+            name,
+        })
+    }
+}

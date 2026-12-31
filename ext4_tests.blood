@@ -1,0 +1,715 @@
+/// Comprehensive unit & integration test suite for `ext4_image`.
+///
+/// Covers:
+/// - Castagnoli CRC32C against Linux ext4 & `ext4-view` reference test vectors + iSCSI check value
+/// - Superblock parsing across 1024B / 2048B / 4096B / 65536B block sizes, 32-bit & 64-bit BGDs
+/// - Multi-group images (group 0 & group 1+ inodes and data blocks)
+/// - `METADATA_CSUM` CRC32C validation AND corruption detection on every structure:
+///   superblock, block group descriptor, inode, extent tree block, and directory tail block (`0xDE`)
+/// - `INCOMPAT_CSUM_SEED` vs UUID-derived checksum seed
+/// - Depth-0 and depth-1 extent trees (multi-extent files, O(log N) lookup, `ExtentIter`)
+/// - Sparse files with leading/middle/trailing holes AND unwritten extents (`ee_len > 32768`)
+/// - Legacy ext2/ext3 direct + single indirect + double indirect block maps (`!EXTENTS_FL`)
+/// - Fast symlinks (`<= 59`B) and long block symlinks (`>= 60`B), absolute/relative symlink resolution,
+///   symlink chains, `lookup_path_nofollow`, and symlink loop detection (`TooManySymlinks`)
+/// - Multi-block directories, `.`/`..`/duplicate slash path normalization, HTree directory block checksums
+/// - Adversarial corruption, truncation, bad magic, zero `blocks_per_group`, bad `rec_len`, extent depth loops (0 traps)
+namespace ext4_image
+
+priv fn make_pattern(len: u64, mul: u64, xor_tag: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push((((i * mul) ^ (i >> 3u64) ^ xor_tag) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. CRC32C Castagnoli Reference Vectors
+// ---------------------------------------------------------------------------
+
+test "crc32c_ext4_view_and_iscsi_vectors" {
+    // Exact vectors from nicholasbishop/ext4-view-rs src/checksum.rs:
+    let c1: Crc32c = Crc32c.new()
+    c1.update_u32_le(1u32)
+    c1.update_u32_le(2u32)
+    assert c1.finalize() == 0x858C_13D3u32
+
+    let c2: Crc32c = Crc32c.with_seed(123u32)
+    c2.update_u32_le(1u32)
+    c2.update_u32_le(2u32)
+    assert c2.finalize() == 0xFC52_7A0Au32
+
+    // Standard RFC 3720 / iSCSI check value for ASCII "123456789": 0xE3069283.
+    let check_input: [u8] = "123456789"
+    assert crc32c_iscsi(check_input) == 0xE306_9283u32
+
+    // Big-endian update matches manual byte order.
+    let c3: Crc32c = Crc32c.new()
+    c3.update_u32_be(0x0102_0304u32)
+    assert c3.finalize() == crc32c_raw(CRC32C_INIT, [1u8, 2u8, 3u8, 4u8])
+}
+
+// ---------------------------------------------------------------------------
+// 2. Superblock Block Sizes (1024B / 2048B / 4096B / 65536B) & UUID Seed
+// ---------------------------------------------------------------------------
+
+test "ext4_1k_and_4k_roundtrip_with_metadata_csum" {
+    // 1 KiB block size
+    let b1: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let _ = b1.add_dir("/etc", 0x01EDu16, 0u32, 0u32, 1_710_000_000u32)?
+    let _ = b1.add_dir("/etc/conf.d", 0x01E8u16, 0u32, 0u32, 1_710_000_001u32)?
+    let payload: [u8] = "server=alpha\nport=8080\n"
+    let _ = b1.add_file("/etc/conf.d/app.ini", payload, 0x01A4u16, 1000u32, 1000u32, 1_710_000_002u32)?
+    let img1: Vec<u8> = b1.build()?
+
+    let v1: Ext4View = Ext4View.parse(img1.view_of())?
+    assert v1.superblock.block_size == 1024u32
+    assert v1.superblock.first_data_block == 1u32
+    assert v1.superblock.desc_size == 64u16
+    assert v1.superblock.inode_size == 256u16
+    assert v1.superblock.has_metadata_csum()
+    assert v1.superblock.is_64bit()
+    assert v1.superblock.has_extents()
+    assert v1.superblock.has_filetype()
+    assert v1.superblock.volume_name_len() == 10u64
+
+    let ino1: InodeView = v1.lookup_path_str("/etc/conf.d/app.ini")?
+    assert ino1.file_type == .Regular
+    assert ino1.permissions == 0x01A4u16
+    assert ino1.uid == 1000u32
+    assert ino1.gid == 1000u32
+    assert ino1.size == payload.len()
+    assert ino1.mtime.seconds == 1_710_000_002i64
+    assert ino1.crtime is .Some(_)
+    let got1: Vec<u8> = v1.read_file(ino1)?
+    assert slice_eq(got1.view_of(), payload)
+
+    // 4 KiB block size
+    let b4: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_4k())?
+    let big: Vec<u8> = make_pattern(9500u64, 37u64, 0x5Au64)
+    let _ = b4.add_dir("/var", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b4.add_file("/var/blob.bin", big.view_of(), 0x0180u16, 70000u32, 80000u32, 1_720_000_000u32)?
+    let img4: Vec<u8> = b4.build()?
+
+    let v4: Ext4View = Ext4View.parse(img4.view_of())?
+    assert v4.superblock.block_size == 4096u32
+    assert v4.superblock.first_data_block == 0u32
+    let ino4: InodeView = v4.lookup_path_str("/var/blob.bin")?
+    // Verify 32-bit UID/GID high halves (> 65535) survive round-trip.
+    assert ino4.uid == 70000u32
+    assert ino4.gid == 80000u32
+    assert ino4.size == 9500u64
+    let got4: Vec<u8> = v4.read_file(ino4)?
+    assert slice_eq(got4.view_of(), big.view_of())
+}
+
+test "ext4_2k_and_64k_superblock_and_uuid_derived_seed" {
+    // 2 KiB block size without INCOMPAT_CSUM_SEED (checksum_seed derived from UUID)
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.block_size = 2048u32
+    cfg.csum_seed_in_sb = false
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+    let _ = b.add_file("/seed.txt", "uuid-derived", 0x01A4u16, 0u32, 0u32, 0u32)?
+    let img: Vec<u8> = b.build()?
+
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    assert v.superblock.block_size == 2048u32
+    assert !v.superblock.has_csum_seed()
+    assert v.superblock.checksum_seed == crc32c_raw(CRC32C_INIT, cfg.uuid)
+    let ino: InodeView = v.lookup_path_str("/seed.txt")?
+    let data: Vec<u8> = v.read_file(ino)?
+    assert slice_eq(data.view_of(), "uuid-derived")
+
+    // Verify Superblock.parse accepts log_block_size = 6 (65536B) and rejects 7.
+    let sb_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024u64)
+    sb_buf.put_u32_le(0x00u64, 64u32)
+    sb_buf.put_u32_le(0x04u64, 16u32)
+    sb_buf.put_u32_le(0x14u64, 0u32)
+    sb_buf.put_u32_le(0x18u64, 6u32) // 65536B
+    sb_buf.put_u32_le(0x20u64, 16u32)
+    sb_buf.put_u32_le(0x28u64, 64u32)
+    sb_buf.put_u16_le(0x38u64, EXT4_MAGIC)
+    sb_buf.put_u32_le(0x4Cu64, 1u32)
+    sb_buf.put_u16_le(0x58u64, 256u16)
+    sb_buf.put_u32_le(0x60u64, INCOMPAT_FILETYPE | INCOMPAT_EXTENTS)
+    let sb64k: Superblock = Superblock.parse(sb_buf.view_of())?
+    assert sb64k.block_size == 65536u32
+
+    sb_buf.put_u32_le(0x18u64, 7u32)
+    let r_bs: Result<Superblock, Ext4Error> = try Superblock.parse(sb_buf.view_of())
+    assert r_bs is .Err(.InvalidBlockSize { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. 32-bit BGD, 128B Inode, and Multi-Group Images
+// ---------------------------------------------------------------------------
+
+test "ext4_32bit_bgd_128b_inode_and_multigroup" {
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.is_64bit = false
+    cfg.metadata_csum = false
+    cfg.inode_size = 128u16
+    cfg.blocks_per_group = 64u32
+    cfg.inodes_per_group = 16u32
+    cfg.total_blocks = 193u32 // 1 + 3*64 => 3 block groups!
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+
+    // Create 18 files so inodes spill from group 0 (inodes 1..=16) into group 1 (inodes 17..=32).
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let name: str = "/file_$i"
+        let body: Vec<u8> = make_pattern(300u64 + (i * 19u64), 13u64, i)
+        let _ = b.add_file(name, body.view_of(), 0x01A4u16, 10u32, 20u32, 0u32)?
+        i += 1u64
+    }
+    let img: Vec<u8> = b.build()?
+
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    assert v.superblock.num_block_groups == 3u32
+    assert v.superblock.desc_size == 32u16
+    assert v.superblock.inode_size == 128u16
+    assert !v.superblock.is_64bit()
+
+    // Check group 1 descriptor and an inode residing in group 1 (inode > 16).
+    let g1: BlockGroupDesc = v.block_group(1u32)?
+    assert g1.group_index == 1u32
+    let ino17: InodeView = v.lookup_path_str("/file_17")?
+    assert ino17.inode_num > 16u32
+    assert ino17.crtime is .None
+    let got: Vec<u8> = v.read_file(ino17)?
+    let want: Vec<u8> = make_pattern(300u64 + (17u64 * 19u64), 13u64, 17u64)
+    assert slice_eq(got.view_of(), want.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Extent Trees: Multi-Extent Depth 0 & Depth 1, Holes, Unwritten Extents
+// ---------------------------------------------------------------------------
+
+test "ext4_multi_extent_depth0_and_depth1_tree" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+
+    // 3 non-contiguous extents => depth 0 (inline in i_block).
+    let d0_data: Vec<u8> = make_pattern(2900u64, 17u64, 0x11u64)
+    let _ = b.add_multi_extent_file("/depth0.bin", d0_data.view_of(), 1u32, 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    // 8 non-contiguous extents => depth 1 (root ExtentIdx -> 2 checksummed ExtentLeaf blocks!).
+    let d1_data: Vec<u8> = make_pattern(7900u64, 29u64, 0x77u64)
+    let _ = b.add_multi_extent_file("/depth1.bin", d1_data.view_of(), 1u32, 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+
+    // Verify depth 0 tree
+    let ino0: InodeView = v.lookup_path_str("/depth0.bin")?
+    let hdr0: ExtentHeader = parse_extent_header(ino0.i_block, ino0.inode_num)?
+    assert hdr0.depth == 0u16
+    assert hdr0.entries == 3u16
+    let got0: Vec<u8> = v.read_file(ino0)?
+    assert slice_eq(got0.view_of(), d0_data.view_of())
+
+    // Verify depth 1 tree with 2 child blocks & binary search across every logical block
+    let ino1: InodeView = v.lookup_path_str("/depth1.bin")?
+    let hdr1: ExtentHeader = parse_extent_header(ino1.i_block, ino1.inode_num)?
+    assert hdr1.depth == 1u16
+    assert hdr1.entries == 2u16
+    let it: ExtentIter = v.extents(ino1)?
+    let leaf_count: u64 = 0u64
+    loop {
+        let .Some(lf) = it.next()? else { break }
+        assert lf.block == leaf_count.to_u32()
+        assert lf.len == 1u16
+        assert !lf.is_unwritten
+        leaf_count += 1u64
+    }
+    assert leaf_count == 8u64
+
+    let got1: Vec<u8> = v.read_file(ino1)?
+    assert slice_eq(got1.view_of(), d1_data.view_of())
+
+    // Also test range reads crossing extent boundaries.
+    let chunk: [u8; 700] = [0u8; 700]
+    let nread: u64 = v.read_file_range_into(ino1, 2000u64, mut chunk)?
+    assert nread == 700u64
+    assert slice_eq(chunk, d1_data.view_of()[2000u64..2700u64])
+}
+
+test "ext4_sparse_holes_and_unwritten_extents" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+
+    // Layout over 10 logical blocks (10240 bytes):
+    //   [0..2): leading sparse hole -> zeros
+    //   [2..3): written data A
+    //   [3..5): unwritten preallocated extent (physical blocks contain 0xA5 junk!) -> MUST read as zeros
+    //   [5..7): middle sparse hole -> zeros
+    //   [7..8): written data B
+    //   [8..10): trailing sparse hole -> zeros
+    let seg_a: Vec<u8> = make_pattern(1024u64, 5u64, 0x33u64)
+    let seg_b: Vec<u8> = make_pattern(1024u64, 7u64, 0x99u64)
+    let segs: Vec<SparseSegment> = []
+    segs.push(SparseSegment { logical_block: 2u32, data: seg_a.clone(), unwritten: false, unwritten_blocks: 0u16 })
+    segs.push(SparseSegment { logical_block: 3u32, data: [], unwritten: true, unwritten_blocks: 2u16 })
+    segs.push(SparseSegment { logical_block: 7u32, data: seg_b.clone(), unwritten: false, unwritten_blocks: 0u16 })
+
+    let _ = b.add_sparse_file("/sparse_unwritten.bin", 10240u64, move segs, 0x01A4u16, 0u32, 0u32, 0u32)?
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    let ino: InodeView = v.lookup_path_str("/sparse_unwritten.bin")?
+
+    // Verify block mappings explicitly.
+    assert v.map_block(ino, 0u32)? == .Hole { count: 2u32 }
+    assert v.map_block(ino, 2u32)? is .Mapped { count: 1u32, .. }
+    assert v.map_block(ino, 3u32)? is .Unwritten { count: 2u32, .. }
+    assert v.map_block(ino, 5u32)? == .Hole { count: 2u32 }
+    assert v.map_block(ino, 7u32)? is .Mapped { count: 1u32, .. }
+    assert v.map_block(ino, 8u32)? is .Hole { .. }
+
+    // Verify full read zeroes all holes AND unwritten physical blocks.
+    let got: Vec<u8> = v.read_file(ino)?
+    assert got.len() == 10240u64
+    let i: u64 = 0u64
+    while i < 10240u64 {
+        let want_b: u8 = if i >= 2048u64 && i < 3072u64 {
+            seg_a[i - 2048u64]
+        } else if i >= 7168u64 && i < 8192u64 {
+            seg_b[i - 7168u64]
+        } else {
+            0u8
+        }
+        assert got[i] == want_b
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Legacy ext2/ext3 Direct + Single Indirect + Double Indirect Block Maps
+// ---------------------------------------------------------------------------
+
+test "ext2_legacy_direct_single_and_double_indirect_block_map" {
+    // 1 KiB block size => 256 u32 pointers per indirect block.
+    // Direct: 12 blocks (12 KiB).
+    // Single indirect: 256 blocks (256 KiB -> total 268 blocks).
+    // Double indirect starts at logical block 268!
+    // Build a 272-block file (278,000 bytes) to exercise direct + single + double indirect!
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.total_blocks = 340u32
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+    let big: Vec<u8> = make_pattern(278_000u64, 41u64, 0xCCu64)
+    let _ = b.add_legacy_block_map_file("/legacy_big.bin", big.view_of(), 0x01A4u16, 0u32, 0u32, 0u32)?
+    let img: Vec<u8> = b.build()?
+
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    let ino: InodeView = v.lookup_path_str("/legacy_big.bin")?
+    assert !ino.uses_extents()
+    assert ino.size == 278_000u64
+
+    // Spot-check direct (block 0, 11), single indirect (block 12, 267), and double indirect (block 268, 271).
+    let check_offsets: [u64; 6] = [0u64, 11u64 * 1024u64, 12u64 * 1024u64, 267u64 * 1024u64, 268u64 * 1024u64, 277_500u64]
+    let ci: u64 = 0u64
+    let sample: [u8; 256] = [0u8; 256]
+    while ci < 6u64 {
+        let off: u64 = check_offsets[ci]
+        let n: u64 = v.read_file_range_into(ino, off, mut sample)?
+        assert n == 256u64
+        assert slice_eq(sample, big.view_of()[off..off + 256u64])
+        ci += 1u64
+    }
+
+    // Full read verification.
+    let full: Vec<u8> = v.read_file(ino)?
+    assert slice_eq(full.view_of(), big.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fast & Block Symlinks, Path Resolution, Cycles, Multi-Block Directories
+// ---------------------------------------------------------------------------
+
+test "ext4_fast_and_block_symlinks_and_path_resolution" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let _ = b.add_dir("/a", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/a/b", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/deep", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/deep/very_long_directory_segment_one", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/deep/very_long_directory_segment_one/segment_two_extra", 0x01EDu16, 0u32, 0u32, 0u32)?
+
+    let _ = b.add_file("/a/b/hello.txt", "hello-ext4", 0x01A4u16, 0u32, 0u32, 0u32)?
+    let long_target: [u8] = "/deep/very_long_directory_segment_one/segment_two_extra/final_payload.txt"
+    assert long_target.len() > 60u64
+    let _ = b.add_file(
+        "/deep/very_long_directory_segment_one/segment_two_extra/final_payload.txt",
+        "long-symlink-target-ok",
+        0x01A4u16, 0u32, 0u32, 0u32,
+    )?
+
+    // Fast symlink (relative, <= 59B)
+    let _ = b.add_symlink("/a/fast_rel", "b/hello.txt", 0u32, 0u32, 0u32)?
+    // Fast symlink (absolute, <= 59B)
+    let _ = b.add_symlink("/fast_abs", "/a/b/hello.txt", 0u32, 0u32, 0u32)?
+    // Block symlink (>= 60B)
+    let _ = b.add_symlink("/block_sym", long_target, 0u32, 0u32, 0u32)?
+    // Directory symlink
+    let _ = b.add_symlink("/dir_sym", "/a/b", 0u32, 0u32, 0u32)?
+    // Mutual symlink loop
+    let _ = b.add_symlink("/loop_a", "/loop_b", 0u32, 0u32, 0u32)?
+    let _ = b.add_symlink("/loop_b", "/loop_a", 0u32, 0u32, 0u32)?
+
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+
+    // Fast symlink inspection & follow
+    let sym_fast: InodeView = v.lookup_path_str_nofollow("/a/fast_rel")?
+    assert sym_fast.is_fast_symlink()
+    assert !sym_fast.uses_extents()
+    let t_fast: Vec<u8> = v.read_symlink(sym_fast)?
+    assert slice_eq(t_fast.view_of(), "b/hello.txt")
+
+    let followed_fast: InodeView = v.lookup_path_str("/a/fast_rel")?
+    assert slice_eq(v.read_file(followed_fast)?.view_of(), "hello-ext4")
+
+    // Block symlink inspection & follow
+    let sym_blk: InodeView = v.lookup_path_str_nofollow("/block_sym")?
+    assert !sym_blk.is_fast_symlink()
+    assert sym_blk.uses_extents()
+    let t_blk: Vec<u8> = v.read_symlink(sym_blk)?
+    assert slice_eq(t_blk.view_of(), long_target)
+
+    let followed_blk: InodeView = v.lookup_path_str("/block_sym")?
+    assert slice_eq(v.read_file(followed_blk)?.view_of(), "long-symlink-target-ok")
+
+    // Normalization: `.`, `..`, duplicate slashes, symlinked intermediate dir
+    let via_dir_sym: InodeView = v.lookup_path_str("///dir_sym//./../b/hello.txt")?
+    assert slice_eq(v.read_file(via_dir_sym)?.view_of(), "hello-ext4")
+
+    let root_via_dots: InodeView = v.lookup_path_str("/a/b/../../..")?
+    assert root_via_dots.inode_num == EXT4_ROOT_INODE
+
+    // Trailing slash on regular file fails with NotADirectory.
+    let r_tr: Result<InodeView, Ext4Error> = try v.lookup_path_str("/a/b/hello.txt/")
+    assert r_tr is .Err(.NotADirectory)
+
+    // Symlink loop fails with TooManySymlinks.
+    let r_loop: Result<InodeView, Ext4Error> = try v.lookup_path_str("/loop_a")
+    assert r_loop is .Err(.TooManySymlinks)
+}
+
+test "ext4_multiblock_directory_iteration" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let _ = b.add_dir("/many", 0x01EDu16, 0u32, 0u32, 0u32)?
+    // 55 entries with ~20B names => > 1500 bytes => spans 2 directory blocks (each 1024B with 0xDE checksum tail)!
+    let i: u64 = 0u64
+    while i < 55u64 {
+        let name: str = "/many/entry_item_number_$i"
+        let _ = b.add_file(name, "x", 0x01A4u16, 0u32, 0u32, 0u32)?
+        i += 1u64
+    }
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    let dir_ino: InodeView = v.lookup_path_str("/many")?
+    assert dir_ino.size >= 2048u64
+
+    let it: DirEntryIter = v.read_dir(dir_ino)?
+    let count: u64 = 0u64
+    let non_dots: u64 = 0u64
+    loop {
+        let .Some(e) = it.next()? else { break }
+        count += 1u64
+        if !e.is_dot_or_dotdot() {
+            non_dots += 1u64
+            assert e.file_type == .Regular
+        }
+    }
+    assert count == 57u64 // "." + ".." + 55 files
+    assert non_dots == 55u64
+    let last_ino: InodeView = v.lookup_path_str("/many/entry_item_number_54")?
+    assert last_ino.size == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. METADATA_CSUM Corruption Detection on Every Metadata Structure
+// ---------------------------------------------------------------------------
+
+test "ext4_metadata_csum_corruption_detection_all_structures" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let d1_data: Vec<u8> = make_pattern(6000u64, 19u64, 0x22u64)
+    let _ = b.add_multi_extent_file("/d1.bin", d1_data.view_of(), 1u32, 0x01A4u16, 0u32, 0u32, 0u32)?
+    let good: Vec<u8> = b.build()?
+
+    // Baseline passes.
+    let v_ok: Ext4View = Ext4View.parse(good.view_of())?
+    let ino_ok: InodeView = v_ok.lookup_path_str("/d1.bin")?
+    let _ = v_ok.read_file(ino_ok)?
+
+    // 1. Corrupt Superblock reserved byte -> BadSuperblockChecksum
+    let c_sb: Vec<u8> = good.clone()
+    c_sb[SUPERBLOCK_OFFSET + 0x284u64] = c_sb[SUPERBLOCK_OFFSET + 0x284u64] ^ 0xFFu8
+    let r_sb: Result<Ext4View, Ext4Error> = try Ext4View.parse(c_sb.view_of())
+    assert r_sb is .Err(.BadSuperblockChecksum { .. })
+
+    // 2. Corrupt Block Group Descriptor -> BadGroupDescChecksum
+    let c_bgd: Vec<u8> = good.clone()
+    let bgd_off: u64 = bgd_byte_offset(v_ok.superblock, 0u32)?
+    c_bgd[bgd_off + 0x14u64] = c_bgd[bgd_off + 0x14u64] ^ 0x01u8
+    let r_bgd: Result<Ext4View, Ext4Error> = try Ext4View.parse(c_bgd.view_of())
+    assert r_bgd is .Err(.BadGroupDescChecksum { .. })
+
+    // 3. Corrupt Inode -> BadInodeChecksum
+    let c_ino: Vec<u8> = good.clone()
+    let bg0: BlockGroupDesc = v_ok.block_group(0u32)?
+    let root_ino_off: u64 = (bg0.inode_table * 1024u64) + 256u64 // inode 2 => index 1
+    c_ino[root_ino_off + 0x10u64] = c_ino[root_ino_off + 0x10u64] ^ 0x01u8
+    let v_cino: Ext4View = Ext4View.parse(c_ino.view_of())?
+    let r_ino: Result<InodeView, Ext4Error> = try v_cino.read_root_inode()
+    assert r_ino is .Err(.BadInodeChecksum { .. })
+
+    // 4. Corrupt Directory Block Tail Checksum -> BadDirBlockChecksum
+    let c_dir: Vec<u8> = good.clone()
+    let root_ino: InodeView = v_ok.read_root_inode()?
+    let .Mapped { phys_block: dir_blk, .. } = v_ok.map_block(root_ino, 0u32)? else { assert false; return }
+    let dir_tail_csum_off: u64 = (dir_blk * 1024u64) + 1020u64
+    c_dir[dir_tail_csum_off] = c_dir[dir_tail_csum_off] ^ 0x40u8
+    let v_cdir: Ext4View = Ext4View.parse(c_dir.view_of())?
+    let r_dir: Result<InodeView, Ext4Error> = try v_cdir.lookup_path_str("/d1.bin")
+    assert r_dir is .Err(.BadDirBlockChecksum { .. })
+
+    // 5. Corrupt Depth-1 Extent Child Block -> BadExtentChecksum
+    let c_ext: Vec<u8> = good.clone()
+    let ext_child_blk: u64 = u64_from_hilo(
+        std.bytes.load_u16_le(ino_ok.i_block, 20u64).to_u32(),
+        std.bytes.load_u32_le(ino_ok.i_block, 16u64),
+    )
+    let ext_csum_off: u64 = (ext_child_blk * 1024u64) + 1020u64
+    c_ext[ext_csum_off] = c_ext[ext_csum_off] ^ 0x80u8
+    let v_cext: Ext4View = Ext4View.parse(c_ext.view_of())?
+    let ino_cext: InodeView = v_cext.lookup_path_str("/d1.bin")?
+    let r_ext: Result<Vec<u8>, Ext4Error> = try v_cext.read_file(ino_cext)
+    assert r_ext is .Err(.BadExtentChecksum { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 8. Truncation, Malformed Headers, Loops & Corrupt Entries (Zero Traps)
+// ---------------------------------------------------------------------------
+
+test "ext4_corrupt_inputs_return_errors_without_trapping" {
+    // Empty & truncated inputs
+    let r0: Result<Ext4View, Ext4Error> = try Ext4View.parse([])
+    assert r0 is .Err(.Truncated { .. })
+    let short: [u8; 1500] = [0u8; 1500]
+    let r1: Result<Ext4View, Ext4Error> = try Ext4View.parse(short)
+    assert r1 is .Err(.Truncated { .. })
+
+    // All zeros (2048B) -> InvalidMagic
+    let zeros: [u8; 2048] = [0u8; 2048]
+    let r2: Result<Ext4View, Ext4Error> = try Ext4View.parse(zeros)
+    assert r2 is .Err(.InvalidMagic { .. })
+
+    // Build an unchecksummed image so we can inject targeted structural corruptions.
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.metadata_csum = false
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+    let _ = b.add_file("/a.txt", "abc", 0x01A4u16, 0u32, 0u32, 0u32)?
+    let base: Vec<u8> = b.build()?
+
+    // Zero blocks_per_group -> InvalidBlocksPerGroup (no div-by-zero!)
+    let bad_bpg: Vec<u8> = base.clone()
+    bad_bpg[SUPERBLOCK_OFFSET + 0x20u64] = 0u8
+    bad_bpg[SUPERBLOCK_OFFSET + 0x21u64] = 0u8
+    bad_bpg[SUPERBLOCK_OFFSET + 0x22u64] = 0u8
+    bad_bpg[SUPERBLOCK_OFFSET + 0x23u64] = 0u8
+    let e_bpg: Result<Ext4View, Ext4Error> = try Ext4View.parse(bad_bpg.view_of())
+    assert e_bpg is .Err(.InvalidBlocksPerGroup)
+
+    // Unknown incompatible feature bit -> UnsupportedIncompatFeatures
+    let bad_feat: Vec<u8> = base.clone()
+    bad_feat[SUPERBLOCK_OFFSET + 0x62u64] = bad_feat[SUPERBLOCK_OFFSET + 0x62u64] | 0x02u8
+    let e_feat: Result<Ext4View, Ext4Error> = try Ext4View.parse(bad_feat.view_of())
+    assert e_feat is .Err(.UnsupportedIncompatFeatures { .. })
+
+    // Corrupt directory entry rec_len = 0 (infinite loop attack) -> InvalidDirEntry
+    let v_base: Ext4View = Ext4View.parse(base.view_of())?
+    let root_ino: InodeView = v_base.read_root_inode()?
+    let .Mapped { phys_block: dir_blk, .. } = v_base.map_block(root_ino, 0u32)? else { assert false; return }
+    let bad_dir: Vec<u8> = base.clone()
+    bad_dir[(dir_blk * 1024u64) + 4u64] = 0u8
+    bad_dir[(dir_blk * 1024u64) + 5u64] = 0u8
+    let v_bdir: Ext4View = Ext4View.parse(bad_dir.view_of())?
+    let e_dir: Result<InodeView, Ext4Error> = try v_bdir.lookup_path_str("/a.txt")
+    assert e_dir is .Err(.InvalidDirEntry { .. })
+
+    // Corrupt extent header magic in file inode -> InvalidExtentMagic
+    let bg0: BlockGroupDesc = v_base.block_group(0u32)?
+    let a_ino: InodeView = v_base.lookup_path_str("/a.txt")?
+    let a_off: u64 = (bg0.inode_table * 1024u64) + ((a_ino.inode_num - 1u32).to_u64() * 256u64)
+    let bad_ext: Vec<u8> = base.clone()
+    bad_ext[a_off + INODE_I_BLOCK_OFFSET] = 0x00u8
+    let v_bext: Ext4View = Ext4View.parse(bad_ext.view_of())?
+    let a_ino_bad: InodeView = v_bext.read_inode(a_ino.inode_num)?
+    let e_ext: Result<Vec<u8>, Ext4Error> = try v_bext.read_file(a_ino_bad)
+    assert e_ext is .Err(.InvalidExtentMagic { .. })
+
+    // BufferTooSmall check on read_file_into
+    let tiny: [u8; 2] = [0u8; 2]
+    let e_buf: Result<u64, Ext4Error> = try v_base.read_file_into(a_ino, mut tiny)
+    assert e_buf is .Err(.BufferTooSmall { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Extended Spec Coverage: Empty Files, All FileTypes, Timestamps, HTree,
+//    META_BG, Encrypted/Inline Flags, Depth Loops, Deleted Dir Slots
+// ---------------------------------------------------------------------------
+
+test "ext4_empty_file_and_all_filetypes_and_timestamps" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let _ = b.add_file("/empty.dat", [], 0x01A4u16, 0u32, 0u32, 1_700_000_123u32)?
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    let ino: InodeView = v.lookup_path_str("/empty.dat")?
+    assert ino.size == 0u64
+    let buf: [u8; 8] = [0u8; 8]
+    assert v.read_file_into(ino, mut buf)? == 0u64
+    assert v.read_file_range_into(ino, 0u64, mut buf)? == 0u64
+    assert v.read_file(ino)?.len() == 0u64
+
+    // All 7 POSIX file types round-trip through mode bits and dir entry codes.
+    let fts: [FileType; 7] = [
+        .Regular, .Directory, .CharDevice, .BlockDevice, .Fifo, .Socket, .Symlink,
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let ft: FileType = fts[i]
+        let de: u8 = ft.to_dir_entry()
+        assert FileType.from_dir_entry(de) == .Some(ft)
+        let mb: u16 = ft.to_mode_bits()
+        assert FileType.from_mode(mb | 0x01A4u16) == .Some(ft)
+        i += 1u64
+    }
+    assert FileType.from_dir_entry(0u8) is .None
+    assert FileType.from_dir_entry(8u8) is .None
+    assert FileType.from_mode(0x01A4u16) is .None
+
+    // Timestamp decoding: post-2038 epoch extension + nanoseconds + invalid nanoseconds.
+    let ts_base: Timestamp = Timestamp.from_raw(1_700_000_000u32, .None, 2u32)?
+    assert ts_base.seconds == 1_700_000_000i64
+    assert ts_base.nanoseconds == 0u32
+
+    let extra_ok: u32 = (123_456_789u32 << 2u32) | 1u32 // +2^32 seconds, 123456789 ns
+    let ts_ext: Timestamp = Timestamp.from_raw(100u32, .Some(extra_ok), 2u32)?
+    assert ts_ext.seconds == 4_294_967_396i64
+    assert ts_ext.nanoseconds == 123_456_789u32
+
+    let extra_bad: u32 = 1_000_000_000u32 << 2u32
+    let r_ts: Result<Timestamp, Ext4Error> = try Timestamp.from_raw(0u32, .Some(extra_bad), 2u32)
+    assert r_ts is .Err(.InvalidTimestamp { .. })
+}
+
+test "ext4_encrypted_inline_extent_depth_loop_and_deleted_dir_slot" {
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.metadata_csum = false
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+    let d1_data: Vec<u8> = make_pattern(6000u64, 11u64, 0x44u64)
+    let _ = b.add_multi_extent_file("/d1.bin", d1_data.view_of(), 1u32, 0x01A4u16, 0u32, 0u32, 0u32)?
+    let _ = b.add_file("/keep.txt", "kept", 0x01A4u16, 0u32, 0u32, 0u32)?
+    let base: Vec<u8> = b.build()?
+    let v_base: Ext4View = Ext4View.parse(base.view_of())?
+    let bg0: BlockGroupDesc = v_base.block_group(0u32)?
+
+    // 1. Encrypted inode flag -> Encrypted error
+    let keep_ino: InodeView = v_base.lookup_path_str("/keep.txt")?
+    let keep_off: u64 = (bg0.inode_table * 1024u64) + ((keep_ino.inode_num - 1u32).to_u64() * 256u64)
+    let enc_img: Vec<u8> = base.clone()
+    let enc_flags: u32 = keep_ino.flags | INODE_FLAG_ENCRYPT
+    enc_img.put_u32_le(keep_off + 0x20u64, enc_flags)
+    let v_enc: Ext4View = Ext4View.parse(enc_img.view_of())?
+    let ino_enc: InodeView = v_enc.read_inode(keep_ino.inode_num)?
+    let r_enc: Result<Vec<u8>, Ext4Error> = try v_enc.read_file(ino_enc)
+    assert r_enc is .Err(.Encrypted { .. })
+
+    // 2. Inline data inode flag -> InlineDataUnsupported error
+    let inl_img: Vec<u8> = base.clone()
+    inl_img.put_u32_le(keep_off + 0x20u64, keep_ino.flags | INODE_FLAG_INLINE_DATA)
+    let v_inl: Ext4View = Ext4View.parse(inl_img.view_of())?
+    let ino_inl: InodeView = v_inl.read_inode(keep_ino.inode_num)?
+    let r_inl: Result<Vec<u8>, Ext4Error> = try v_inl.read_file(ino_inl)
+    assert r_inl is .Err(.InlineDataUnsupported { .. })
+
+    // 3. Extent depth mismatch loop (depth-1 root pointing to child with depth=1) -> InvalidExtentDepth
+    let d1_ino: InodeView = v_base.lookup_path_str("/d1.bin")?
+    let child_blk: u64 = u64_from_hilo(
+        std.bytes.load_u16_le(d1_ino.i_block, 20u64).to_u32(),
+        std.bytes.load_u32_le(d1_ino.i_block, 16u64),
+    )
+    let loop_ext: Vec<u8> = base.clone()
+    loop_ext.put_u16_le((child_blk * 1024u64) + 6u64, 1u16) // corrupt child depth to 1
+    let v_loop: Ext4View = Ext4View.parse(loop_ext.view_of())?
+    let ino_loop: InodeView = v_loop.read_inode(d1_ino.inode_num)?
+    let r_dep: Result<Vec<u8>, Ext4Error> = try v_loop.read_file(ino_loop)
+    assert r_dep is .Err(.InvalidExtentDepth { .. })
+
+    // 4. Zeroing a directory entry's inode (deleted slot) causes DirEntryIter to skip it cleanly!
+    let root_ino: InodeView = v_base.read_root_inode()?
+    let .Mapped { phys_block: dir_blk, .. } = v_base.map_block(root_ino, 0u32)? else { assert false; return }
+    let del_img: Vec<u8> = base.clone()
+    // Root entries: "." (0..12), ".." (12..24), "d1.bin" (24..40), "keep.txt" (40..1024)
+    del_img.put_u32_le((dir_blk * 1024u64) + 24u64, 0u32) // delete "d1.bin"
+    let v_del: Ext4View = Ext4View.parse(del_img.view_of())?
+    let r_nf: Result<InodeView, Ext4Error> = try v_del.lookup_path_str("/d1.bin")
+    assert r_nf is .Err(.NotFound)
+    let still_ok: InodeView = v_del.lookup_path_str("/keep.txt")?
+    assert slice_eq(v_del.read_file(still_ok)?.view_of(), "kept")
+}
+
+test "ext4_htree_dir_checksum_and_meta_bg_offset_and_api_errors" {
+    // Verify HTree root & internal directory block checksums (valid, bad checksum, overflow count).
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let img: Vec<u8> = b.build()?
+    let v: Ext4View = Ext4View.parse(img.view_of())?
+    let root: InodeView = v.read_root_inode()?
+    let ht_ino: InodeView = root
+    ht_ino.flags = ht_ino.flags | INODE_FLAG_INDEX
+
+    // Construct a synthetic valid HTree root block (1024 bytes): limit at 0x20, count=2 at 0x22.
+    let hblk: std.bytes.Bytes = std.bytes.Bytes.zeroed(1024u64)
+    hblk.put_u16_le(0x20u64, 120u16) // limit
+    hblk.put_u16_le(0x22u64, 2u16)   // count
+    hblk.put_u32_le(0x24u64, 1u32)
+    hblk.put_u32_le(1016u64, 0u32)   // tail reserved
+    let c: Crc32c = Crc32c.with_seed(ht_ino.checksum_base_state)
+    c.update(hblk.view_of()[0u64..0x20u64 + 16u64])
+    c.update_u32_le(0u32)
+    c.update_u32_le(0u32)
+    let hcsum: u32 = c.finalize()
+    hblk.put_u32_le(1020u64, hcsum)
+    verify_dir_block_checksum(v.superblock, ht_ino, hblk.view_of(), true)?
+
+    // Corrupt checksum -> BadDirBlockChecksum
+    hblk.put_u32_le(1020u64, hcsum ^ 1u32)
+    let r_ht_bad: Result<(), Ext4Error> = try verify_dir_block_checksum(v.superblock, ht_ino, hblk.view_of(), true)
+    assert r_ht_bad is .Err(.BadDirBlockChecksum { .. })
+
+    // Overflow count (0xFFFF) -> InvalidDirEntry (no panic!)
+    hblk.put_u16_le(0x22u64, 0xFFFFu16)
+    let r_ht_ovf: Result<(), Ext4Error> = try verify_dir_block_checksum(v.superblock, ht_ino, hblk.view_of(), true)
+    assert r_ht_ovf is .Err(.InvalidDirEntry { .. })
+
+    // Verify META_BG block group descriptor byte offset calculation.
+    let sb_m: Superblock = v.superblock
+    sb_m.feature_incompat = sb_m.feature_incompat | INCOMPAT_META_BG
+    sb_m.first_meta_bg = 1u32
+    sb_m.num_block_groups = 32u32
+    sb_m.blocks_per_group = 1024u32
+    // Group 0 (< 1 * 16) uses normal table at block 2.
+    assert bgd_byte_offset(sb_m, 0u32)? == 2048u64
+    // Group 16 (>= 1 * 16) resides at first block of meta block group 16: (1 + 16*1024) * 1024.
+    assert bgd_byte_offset(sb_m, 16u32)? == (1u64 + (16u64 * 1024u64)) * 1024u64
+
+    // API error coverage: NotAbsolute, IsADirectory, NotASymlink, InvalidInodeNumber.
+    let r_rel: Result<InodeView, Ext4Error> = try v.lookup_path_str("relative/path")
+    assert r_rel is .Err(.NotAbsolute)
+    let r_isdir: Result<Vec<u8>, Ext4Error> = try v.read_file(root)
+    assert r_isdir is .Err(.IsADirectory)
+    let r_nosym: Result<Vec<u8>, Ext4Error> = try v.read_symlink(root)
+    assert r_nosym is .Err(.NotASymlink)
+    let r_ino0: Result<InodeView, Ext4Error> = try v.read_inode(0u32)
+    assert r_ino0 is .Err(.InvalidInodeNumber { .. })
+}

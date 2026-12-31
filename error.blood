@@ -1,0 +1,206 @@
+/// Zero-allocation error taxonomy (`Ext4Error`) and checked arithmetic / byte-slice
+/// helpers shared across all `ext4_image` modules.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation views and
+/// `@budget(max_heap_allocs: 0)` callers stay heap-free on both success and error paths.
+namespace ext4_image
+
+/// Recoverable parsing, validation, checksum, traversal, and image-building errors.
+@derive(Copy, Eq, Show)
+pub enum Ext4Error {
+    /// Image or slice ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed or underflowed format bounds.
+    IntegerOverflow
+
+    // -- Superblock errors --
+
+    /// Superblock magic (`s_magic` at offset `0x38`) was not `0xEF53`.
+    InvalidMagic { pub found: u16 }
+    /// Superblock `s_log_block_size` exceeded the supported ext4 range (`0..=6`, 1 KiB..=64 KiB).
+    InvalidBlockSize { pub log_block_size: u32 }
+    /// Superblock `s_first_data_block` exceeded `blocks_count`.
+    InvalidFirstDataBlock { pub first_data_block: u32 }
+    /// Superblock `s_blocks_per_group` was zero.
+    InvalidBlocksPerGroup
+    /// Superblock `s_inodes_per_group` was zero.
+    InvalidInodesPerGroup
+    /// Computed number of block groups exceeded `u32::MAX` or was zero.
+    TooManyBlockGroups
+    /// Superblock `s_inode_size` was invalid (`< 128`, `> block_size`, or `< 0x84` with `METADATA_CSUM`).
+    InvalidInodeSize { pub inode_size: u16 }
+    /// Superblock `s_desc_size` was invalid (`< 64` when `INCOMPAT_64BIT` is set, or `> block_size`).
+    InvalidDescSize { pub desc_size: u16 }
+    /// Superblock declared unsupported or unknown incompatible feature bits.
+    UnsupportedIncompatFeatures { pub bits: u32 }
+    /// Superblock was missing required incompatible feature bits.
+    MissingRequiredFeatures { pub bits: u32 }
+
+    // -- CRC32C Metadata Checksum errors --
+
+    /// Superblock CRC32C checksum mismatch (`s_checksum` at `0x3FC`).
+    BadSuperblockChecksum { pub expected: u32, pub actual: u32 }
+    /// Block group descriptor CRC32C checksum mismatch (`bg_checksum` at `0x1E`).
+    BadGroupDescChecksum { pub group: u32, pub expected: u16, pub actual: u16 }
+    /// Inode CRC32C checksum mismatch (`l_i_checksum_lo` / `i_checksum_hi`).
+    BadInodeChecksum { pub inode: u32, pub expected: u32, pub actual: u32 }
+    /// Extent tree node block CRC32C checksum mismatch.
+    BadExtentChecksum { pub inode: u32, pub expected: u32, pub actual: u32 }
+    /// Directory block CRC32C checksum mismatch (leaf tail `0xDE` or htree internal node).
+    BadDirBlockChecksum { pub inode: u32, pub expected: u32, pub actual: u32 }
+
+    // -- Group / Inode / Block errors --
+
+    /// Requested block group index was outside `0..num_block_groups`.
+    GroupOutOfBounds { pub group: u32 }
+    /// Requested inode number was zero or exceeded filesystem inode table bounds.
+    InvalidInodeNumber { pub inode: u32 }
+    /// Computed inode byte offset fell outside the image or valid block range.
+    InodeOutOfBounds { pub inode: u32 }
+    /// Inode `i_mode` file-type nibble did not match any known POSIX file type.
+    InvalidFileType { pub raw: u16 }
+    /// Inode timestamp nanoseconds exceeded `999_999_999`.
+    InvalidTimestamp { pub inode: u32 }
+    /// Referenced physical block lay in the reserved boot region or `>= blocks_count`.
+    BlockOutOfBounds { pub block: u64 }
+    /// Inode is marked encrypted (`EXT4_ENCRYPT_FL`) and cannot be read in cleartext.
+    Encrypted { pub inode: u32 }
+    /// Inode uses unsupported `EXT4_INLINE_DATA_FL` storage.
+    InlineDataUnsupported { pub inode: u32 }
+
+    // -- Extent Tree / Block Map errors --
+
+    /// Extent node header magic (`eh_magic`) was not `0xF30A`.
+    InvalidExtentMagic { pub inode: u32, pub found: u16 }
+    /// Extent node depth exceeded 5 or did not decrease strictly by 1 per level.
+    InvalidExtentDepth { pub inode: u32, pub depth: u16 }
+    /// Extent node size or entry count exceeded node buffer or block size.
+    ExtentCorrupt { pub inode: u32 }
+    /// Extent referenced a physical block range outside `blocks_count`.
+    ExtentOutOfBounds { pub inode: u32 }
+
+    // -- Directory & Path Resolution errors --
+
+    /// Directory entry header or `rec_len` was truncated, `< 8`, or exceeded block bounds.
+    InvalidDirEntry { pub inode: u32, pub offset: u64 }
+    /// Directory entry `file_type` byte was outside `1..=7`.
+    InvalidDirEntryFileType { pub inode: u32, pub raw: u8 }
+    /// Directory entry name was empty, contained NUL or `'/'`, or exceeded `rec_len`.
+    InvalidDirEntryName { pub inode: u32 }
+    /// Expected a directory inode during traversal or `read_dir`.
+    NotADirectory
+    /// Expected a non-directory (regular file) when reading file data.
+    IsADirectory
+    /// Expected a symbolic link inode.
+    NotASymlink
+    /// Expected a regular file inode.
+    NotARegularFile
+    /// Named path or directory child was not found.
+    NotFound
+    /// Path was empty or did not begin with `'/'`.
+    NotAbsolute
+    /// Path exceeded maximum path length (4096 bytes) during resolution.
+    PathTooLong
+    /// Exceeded maximum symlink indirection limit (40 hops — possible symlink loop).
+    TooManySymlinks
+    /// Symlink target was empty or contained a NUL byte.
+    InvalidSymlinkTarget
+
+    // -- Buffer & Builder errors --
+
+    /// Caller-provided output buffer was smaller than the data to read.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Invalid configuration or input supplied to `Ext4ImageBuilder`.
+    InvalidBuilderInput
+}
+
+/// Checked `a + b` returning `Ext4Error.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { Ext4Error } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `a - b` returning `Ext4Error.IntegerOverflow` on `u64` underflow.
+@inline(always)
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { Ext4Error } {
+    if b > a {
+        fail .IntegerOverflow
+    }
+    a - b
+}
+
+/// Checked `a * b` returning `Ext4Error.IntegerOverflow` on `u64` overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Ext4Error } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Overflow-safe ceiling division `ceil(n / d)` for `d > 0`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 fails { Ext4Error } {
+    if d == 0u64 {
+        fail .IntegerOverflow
+    }
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+/// Combine high and low `u16` halves into a `u32`.
+@inline(always)
+pub fn u32_from_hilo(hi: u16, lo: u16) -> u32 {
+    (hi.to_u32() << 16u32) | lo.to_u32()
+}
+
+/// Combine high and low `u32` halves into a `u64`.
+@inline(always)
+pub fn u64_from_hilo(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32u64) | lo.to_u64()
+}
+
+/// Zero-allocation byte-for-byte slice equality check.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copy `count` bytes from `src[src_off..]` into `dst[dst_off..]`.
+@inline(always)
+pub fn copy_bytes_into(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+/// Zero-fill `count` bytes in `dst[dst_off..dst_off + count]`.
+@inline(always)
+pub fn fill_bytes_zero(mut dst: [u8], dst_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = 0u8
+        i += 1u64
+    }
+}

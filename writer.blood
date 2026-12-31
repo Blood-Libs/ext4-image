@@ -1,0 +1,1461 @@
+/// Canonical Linux ext4/ext2 Filesystem Image Builder (`Ext4ImageBuilder`).
+///
+/// Constructs 100% spec-compliant ext4 filesystem images readable by the Linux kernel,
+/// `ext4_image.Ext4View`, and Rust `ext4-view 1.0.0`, supporting:
+/// - Block sizes `1024`, `2048`, and `4096` bytes
+/// - 32-byte (32-bit) and 64-byte (`INCOMPAT_64BIT`) block group descriptors
+/// - Single and multi-group images (`blocks_per_group`)
+/// - 128-byte and 256-byte inodes with `i_extra_isize = 32`
+/// - Exact Castagnoli CRC32C `METADATA_CSUM` across superblock, block group descriptors,
+///   inodes, extent tree blocks, and directory leaf tail blocks (`0xDE`)
+/// - Nested directories (single-block and multi-block), regular files, multi-extent files
+///   (depth 0 and depth 1 extent trees), sparse files (holes and optional unwritten extents),
+///   fast symlinks (`<= 59` bytes inline in `i_block`), long block-backed symlinks (`>= 60` bytes),
+///   and legacy ext2/ext3 direct + single/double indirect block-map files.
+namespace ext4_image
+
+/// Configuration for `Ext4ImageBuilder`.
+@derive(Copy, Eq, Show)
+pub struct Ext4BuilderConfig {
+    /// Filesystem block size (`1024`, `2048`, or `4096`).
+    pub block_size: u32
+    /// Total blocks in the image (`0` = auto-size to fit content with headroom).
+    pub total_blocks: u32
+    /// Blocks per group (`0` = single group covering all data blocks).
+    pub blocks_per_group: u32
+    /// Inodes per group (`0` = auto-size as multiple of `block_size / inode_size`).
+    pub inodes_per_group: u32
+    /// Inode byte size (`256`, or `128` when `metadata_csum == false`).
+    pub inode_size: u16
+    /// Emit `RO_COMPAT_METADATA_CSUM` CRC32C checksums on all metadata structures.
+    pub metadata_csum: bool
+    /// Store `s_checksum_seed` explicitly (`INCOMPAT_CSUM_SEED`); if `false`, seed derives from UUID.
+    pub csum_seed_in_sb: bool
+    /// Enable `INCOMPAT_64BIT` (64-byte block group descriptors); if `false`, 32-byte descriptors.
+    pub is_64bit: bool
+    /// 128-bit filesystem UUID.
+    pub uuid: [u8; 16]
+    /// 16-byte NUL-padded volume label.
+    pub volume_name: [u8; 16]
+    /// Default Unix timestamp (`< 2^31`) for root and entries with `mtime == 0`.
+    pub default_timestamp: u32
+}
+
+/// Default ext4 configuration: 1024B blocks, 64-bit BGDs, 256B inodes, full `METADATA_CSUM`.
+pub fn Ext4BuilderConfig.default_ext4() -> Ext4BuilderConfig {
+    Ext4BuilderConfig {
+        block_size: 1024u32,
+        total_blocks: 0u32,
+        blocks_per_group: 0u32,
+        inodes_per_group: 0u32,
+        inode_size: 256u16,
+        metadata_csum: true,
+        csum_seed_in_sb: true,
+        is_64bit: true,
+        uuid: [
+            0x45u8, 0x58u8, 0x54u8, 0x34u8, 0xB1u8, 0x00u8, 0x4Du8, 0x10u8,
+            0x9Au8, 0x2Cu8, 0x76u8, 0x17u8, 0x60u8, 0xDEu8, 0xADu8, 0x01u8,
+        ],
+        volume_name: [
+            0x65u8, 0x78u8, 0x74u8, 0x34u8, 0x5Fu8, 0x69u8, 0x6Du8, 0x61u8,
+            0x67u8, 0x65u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ],
+        default_timestamp: 1_700_000_000u32,
+    }
+}
+
+/// Default 4096B-block ext4 configuration with full `METADATA_CSUM`.
+pub fn Ext4BuilderConfig.default_4k() -> Ext4BuilderConfig {
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.block_size = 4096u32
+    cfg
+}
+
+/// One populated or unwritten logical extent segment for `add_sparse_file`.
+pub struct SparseSegment {
+    /// Starting logical block index within the file.
+    pub logical_block: u32
+    /// Raw data bytes written into allocated blocks (empty if `unwritten == true`).
+    pub data: Vec<u8>
+    /// If `true`, emits an unwritten extent (`ee_len = 32768 + unwritten_blocks`) that reads as zeros.
+    pub unwritten: bool
+    /// Number of unwritten blocks when `unwritten == true` (`1..=32767`).
+    pub unwritten_blocks: u16
+}
+
+priv struct DirChildSpec {
+    pub name: Vec<u8>
+    pub node_idx: u64
+    pub file_type: FileType
+}
+
+priv enum NodeKind {
+    Directory { pub parent_idx: u64, pub list_idx: u64 }
+    Regular { pub data: Vec<u8>, pub split_chunk_blocks: u32, pub legacy_block_map: bool }
+    Sparse { pub total_size: u64, pub segments: Vec<SparseSegment> }
+    Symlink { pub target: Vec<u8> }
+}
+
+priv struct BuilderNode {
+    pub inode_num: u32
+    pub mode_perms: u16
+    pub uid: u32
+    pub gid: u32
+    pub mtime: u32
+    pub kind: NodeKind
+}
+
+/// In-memory ext4 filesystem image builder.
+pub struct Ext4ImageBuilder {
+    priv cfg: Ext4BuilderConfig
+    priv nodes: Vec<BuilderNode>
+    priv dir_lists: Vec<Vec<DirChildSpec>>
+    priv next_inode: u32
+}
+
+priv fn log2_block_size(block_size: u32) -> Option<u32> {
+    match block_size {
+        1024u32 => .Some(0u32),
+        2048u32 => .Some(1u32),
+        4096u32 => .Some(2u32),
+        8192u32 => .Some(3u32),
+        16384u32 => .Some(4u32),
+        32768u32 => .Some(5u32),
+        65536u32 => .Some(6u32),
+        _ => .None,
+    }
+}
+
+/// Create a new `Ext4ImageBuilder` initialized with root directory `/` (inode `2`).
+pub fn Ext4ImageBuilder.new(cfg: Ext4BuilderConfig) -> Ext4ImageBuilder fails { Ext4Error } {
+    if log2_block_size(cfg.block_size) is .None {
+        fail .InvalidBuilderInput
+    }
+    if cfg.inode_size < MIN_INODE_SIZE || cfg.inode_size.to_u32() > cfg.block_size {
+        fail .InvalidBuilderInput
+    }
+    if cfg.metadata_csum && cfg.inode_size < MIN_CSUM_INODE_SIZE {
+        fail .InvalidBuilderInput
+    }
+    if (cfg.block_size % cfg.inode_size.to_u32()) != 0u32 {
+        fail .InvalidBuilderInput
+    }
+    let nodes: Vec<BuilderNode> = []
+    let dir_lists: Vec<Vec<DirChildSpec>> = []
+    let root_children: Vec<DirChildSpec> = []
+    dir_lists.push(root_children)
+    nodes.push(BuilderNode {
+        inode_num: EXT4_ROOT_INODE,
+        mode_perms: 0x01EDu16, // 0o755
+        uid: 0u32,
+        gid: 0u32,
+        mtime: cfg.default_timestamp,
+        kind: .Directory { parent_idx: 0u64, list_idx: 0u64 },
+    })
+    Ext4ImageBuilder {
+        cfg,
+        nodes,
+        dir_lists,
+        next_inode: 11u32,
+    }
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Split an absolute path into `(parent_dir_idx, leaf_name)` inside `b.nodes`.
+priv fn resolve_parent_dir(b: Ext4ImageBuilder, path_bytes: [u8]) -> (u64, Vec<u8>) fails { Ext4Error } {
+    let n: u64 = path_bytes.len()
+    if n < 2u64 || path_bytes[0u64] != 0x2Fu8 {
+        fail .InvalidBuilderInput
+    }
+    // Strip trailing slashes.
+    let end: u64 = n
+    while end > 1u64 && path_bytes[end - 1u64] == 0x2Fu8 {
+        end -= 1u64
+    }
+    if end <= 1u64 {
+        fail .InvalidBuilderInput
+    }
+
+    let cur_idx: u64 = 0u64
+    let pos: u64 = 1u64
+    loop {
+        while pos < end && path_bytes[pos] == 0x2Fu8 {
+            pos += 1u64
+        }
+        let cstart: u64 = pos
+        while pos < end && path_bytes[pos] != 0x2Fu8 {
+            pos += 1u64
+        }
+        let cend: u64 = pos
+        let comp: [u8] = path_bytes[cstart..cend]
+        if comp.len() == 0u64 || comp.len() > 255u64 {
+            fail .InvalidBuilderInput
+        }
+        let ci: u64 = 0u64
+        while ci < comp.len() {
+            if comp[ci] == 0u8 {
+                fail .InvalidBuilderInput
+            }
+            ci += 1u64
+        }
+
+        // Check if this is the final component.
+        let scan: u64 = cend
+        while scan < end && path_bytes[scan] == 0x2Fu8 {
+            scan += 1u64
+        }
+        if scan >= end {
+            // Check duplicate in parent directory.
+            if b.nodes[cur_idx].kind is .Directory { list_idx, .. } {
+                let children: view Vec<DirChildSpec> = b.dir_lists[list_idx]
+                let k: u64 = 0u64
+                while k < children.len() {
+                    if slice_eq(children[k].name.view_of(), comp) {
+                        fail .InvalidBuilderInput
+                    }
+                    k += 1u64
+                }
+            } else {
+                fail .NotADirectory
+            }
+            return (cur_idx, copy_slice_to_vec(comp))
+        }
+
+        // Intermediate directory lookup.
+        let found: Option<u64> = .None
+        if b.nodes[cur_idx].kind is .Directory { list_idx, .. } {
+            let children: view Vec<DirChildSpec> = b.dir_lists[list_idx]
+            let k: u64 = 0u64
+            while k < children.len() {
+                if slice_eq(children[k].name.view_of(), comp) {
+                    if children[k].file_type != .Directory {
+                        fail .NotADirectory
+                    }
+                    found = .Some(children[k].node_idx)
+                    break
+                }
+                k += 1u64
+            }
+        } else {
+            fail .NotADirectory
+        }
+        let .Some(next_dir) = found else {
+            fail .NotFound
+        }
+        cur_idx = next_dir
+    }
+}
+
+priv fn attach_child(mut b: Ext4ImageBuilder, parent_idx: u64, move name: Vec<u8>, node_idx: u64, ft: FileType) fails { Ext4Error } {
+    if b.nodes[parent_idx].kind is .Directory { list_idx, .. } {
+        b.dir_lists[list_idx].push(DirChildSpec { name, node_idx, file_type: ft })
+    } else {
+        fail .NotADirectory
+    }
+}
+
+/// Add a directory at absolute `path` (its parent directory must already exist).
+pub fn Ext4ImageBuilder.add_dir(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    mode_perms: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    let list_idx: u64 = b.dir_lists.len()
+    let empty_children: Vec<DirChildSpec> = []
+    b.dir_lists.push(empty_children)
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: mode_perms & S_PERMS_MASK,
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Directory { parent_idx, list_idx },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Directory)?
+    ino
+}
+
+/// Add a regular file at absolute `path` with extent-based storage.
+pub fn Ext4ImageBuilder.add_file(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    data: [u8],
+    mode_perms: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: mode_perms & S_PERMS_MASK,
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Regular { data: copy_slice_to_vec(data), split_chunk_blocks: 0u32, legacy_block_map: false },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Regular)?
+    ino
+}
+
+/// Add a regular file explicitly split into non-contiguous extents of `chunk_blocks` blocks each
+/// (forcing multi-extent depth-0 trees or depth-1 trees when `> 4` extents).
+pub fn Ext4ImageBuilder.add_multi_extent_file(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    data: [u8],
+    chunk_blocks: u32,
+    mode_perms: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    if chunk_blocks == 0u32 {
+        fail .InvalidBuilderInput
+    }
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: mode_perms & S_PERMS_MASK,
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Regular { data: copy_slice_to_vec(data), split_chunk_blocks: chunk_blocks, legacy_block_map: false },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Regular)?
+    ino
+}
+
+/// Add a regular file stored using a legacy ext2/ext3 direct + indirect block map (`!INODE_FLAG_EXTENTS`).
+pub fn Ext4ImageBuilder.add_legacy_block_map_file(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    data: [u8],
+    mode_perms: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: mode_perms & S_PERMS_MASK,
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Regular { data: copy_slice_to_vec(data), split_chunk_blocks: 0u32, legacy_block_map: true },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Regular)?
+    ino
+}
+
+/// Add a sparse regular file with explicit extent segments (holes between segments, plus optional unwritten extents).
+///
+/// Segments must be sorted strictly by ascending `logical_block` without overlapping.
+pub fn Ext4ImageBuilder.add_sparse_file(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    total_size: u64,
+    move segments: Vec<SparseSegment>,
+    mode_perms: u16,
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: mode_perms & S_PERMS_MASK,
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Sparse { total_size, segments },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Regular)?
+    ino
+}
+
+/// Add a symbolic link at absolute `path`.
+///
+/// Targets `<= 59` bytes are stored as fast inline symlinks inside `i_block` (compatible with
+/// Linux ext4 and `ext4-view 1.0.0`); targets `>= 60` bytes are stored as block-backed extent symlinks.
+pub fn Ext4ImageBuilder.add_symlink(
+    mut b: Ext4ImageBuilder,
+    path: str,
+    target: [u8],
+    uid: u32,
+    gid: u32,
+    mtime: u32,
+) -> u32 fails { Ext4Error } {
+    if target.len() == 0u64 {
+        fail .InvalidBuilderInput
+    }
+    let ti: u64 = 0u64
+    while ti < target.len() {
+        if target[ti] == 0u8 {
+            fail .InvalidBuilderInput
+        }
+        ti += 1u64
+    }
+    let pb: [u8] = path
+    let (parent_idx, leaf_name) = resolve_parent_dir(b, pb)?
+    let ino: u32 = b.next_inode
+    b.next_inode += 1u32
+    let node_idx: u64 = b.nodes.len()
+    let ts: u32 = if mtime == 0u32 { b.cfg.default_timestamp } else { mtime }
+    b.nodes.push(BuilderNode {
+        inode_num: ino,
+        mode_perms: 0x01FFu16, // 0o777
+        uid,
+        gid,
+        mtime: ts,
+        kind: .Symlink { target: copy_slice_to_vec(target) },
+    })
+    attach_child(mut b, parent_idx, move leaf_name, node_idx, .Symlink)?
+    ino
+}
+
+// ---------------------------------------------------------------------------
+// Image Layout & Serialization Engine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct LeafSpec {
+    pub logical_block: u32
+    pub phys_start: u64
+    pub len: u16
+    pub is_unwritten: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct GroupLayout {
+    pub first_block: u32
+    pub block_bitmap: u32
+    pub inode_bitmap: u32
+    pub inode_table: u32
+    pub data_start: u32
+    pub end_block: u32
+    pub free_blocks: u32
+    pub free_inodes: u32
+    pub used_dirs: u32
+}
+
+priv struct BlockAllocator {
+    pub next_block: u32
+    pub groups: Vec<GroupLayout>
+    pub cur_group: u64
+    pub allocated: Vec<u32>
+}
+
+priv fn alloc_blocks(mut alloc: BlockAllocator, count: u32) -> u32 fails { Ext4Error } {
+    if count == 0u32 {
+        return 0u32
+    }
+    while alloc.cur_group < alloc.groups.len() {
+        let g: GroupLayout = alloc.groups[alloc.cur_group]
+        if alloc.next_block < g.data_start {
+            alloc.next_block = g.data_start
+        }
+        if alloc.next_block + count <= g.end_block {
+            let start: u32 = alloc.next_block
+            alloc.next_block += count
+            let updated: GroupLayout = g
+            updated.free_blocks -= count
+            alloc.groups[alloc.cur_group] = updated
+            let k: u32 = 0u32
+            while k < count {
+                alloc.allocated.push(start + k)
+                k += 1u32
+            }
+            return start
+        }
+        alloc.cur_group += 1u64
+        if alloc.cur_group < alloc.groups.len() {
+            alloc.next_block = alloc.groups[alloc.cur_group].data_start
+        }
+    }
+    fail .InvalidBuilderInput
+}
+
+@inline(always)
+priv fn align4_u64(v: u64) -> u64 {
+    (v + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+}
+
+/// Set bit `bit_idx` in a bitmap block inside `img`.
+priv fn set_bitmap_bit(mut img: std.bytes.Bytes, bitmap_block: u32, block_size: u64, bit_idx: u32) {
+    let byte_off: u64 = (bitmap_block.to_u64() * block_size) + (bit_idx / 8u32).to_u64()
+    let mask: u8 = (1u32 << (bit_idx & 7u32)).to_u8()
+    let cur: u8 = img.view_of()[byte_off]
+    img.set(byte_off, cur | mask)
+}
+
+/// Write an extent tree (depth 0 if `<= 4` leaves, depth 1 if `> 4` leaves) into `i_block_out[0..60]`
+/// and allocate/checksum any child leaf blocks inside `img`.
+priv fn write_extent_tree(
+    mut img: std.bytes.Bytes,
+    mut alloc: BlockAllocator,
+    block_size: u32,
+    has_csum: bool,
+    csum_base: u32,
+    leaves: [LeafSpec],
+    mut i_block_out: [u8],
+) -> u32 fails { Ext4Error } {
+    let n: u64 = leaves.len()
+    let bs: u64 = block_size.to_u64()
+    let extra_meta_blocks: u32 = 0u32
+
+    if n <= 4u64 {
+        // Depth 0 root inline in i_block (max 4 entries).
+        i_block_out[0u64] = (EXTENT_MAGIC & 0xFFu16).to_u8()
+        i_block_out[1u64] = ((EXTENT_MAGIC >> 8u16) & 0xFFu16).to_u8()
+        i_block_out[2u64] = (n & 0xFFu64).to_u8()
+        i_block_out[3u64] = ((n >> 8u64) & 0xFFu64).to_u8()
+        i_block_out[4u64] = 4u8
+        i_block_out[5u64] = 0u8
+        // depth = 0, generation = 0 already zeroed
+        let i: u64 = 0u64
+        while i < n {
+            let lf: LeafSpec = leaves[i]
+            let off: u64 = (i + 1u64) * EXTENT_ENTRY_LEN
+            let raw_len: u16 = if lf.is_unwritten { lf.len + EXTENT_UNWRITTEN_THRESHOLD } else { lf.len }
+            let start_lo: u32 = (lf.phys_start & 0xFFFF_FFFFu64).to_u32()
+            let start_hi: u16 = ((lf.phys_start >> 32u64) & 0xFFFFu64).to_u16()
+            put_u32_le_slice(mut i_block_out, off, lf.logical_block)
+            put_u16_le_slice(mut i_block_out, off + 4u64, raw_len)
+            put_u16_le_slice(mut i_block_out, off + 6u64, start_hi)
+            put_u32_le_slice(mut i_block_out, off + 8u64, start_lo)
+            i += 1u64
+        }
+        return 0u32
+    }
+
+    // Depth 1 tree: split leaves across 1..=4 child leaf blocks.
+    let csum_bytes: u64 = if has_csum { 4u64 } else { 0u64 }
+    let max_per_blk: u64 = (bs - EXTENT_ENTRY_LEN - csum_bytes) / EXTENT_ENTRY_LEN
+    if max_per_blk == 0u64 {
+        fail .InvalidBuilderInput
+    }
+    // Distribute across 2 leaf blocks if `n >= 6` so multi-child depth-1 binary search is exercised,
+    // while keeping total children <= 4.
+    let chunk_cap: u64 = if n <= max_per_blk * 4u64 {
+        if n >= 6u64 && n <= max_per_blk {
+            (n + 1u64) / 2u64
+        } else {
+            max_per_blk
+        }
+    } else {
+        fail .InvalidBuilderInput
+    }
+
+    let child_blocks: Vec<u32> = []
+    let child_first_lblks: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let take: u64 = if n - pos < chunk_cap { n - pos } else { chunk_cap }
+        let leaf_blk: u32 = alloc_blocks(mut alloc, 1u32)?
+        extra_meta_blocks += 1u32
+        let bstart: u64 = leaf_blk.to_u64() * bs
+
+        img.put_u16_le(bstart + 0u64, EXTENT_MAGIC)
+        img.put_u16_le(bstart + 2u64, take.to_u16())
+        img.put_u16_le(bstart + 4u64, max_per_blk.to_u16())
+        img.put_u16_le(bstart + 6u64, 0u16) // depth 0
+        img.put_u32_le(bstart + 8u64, 0u32)
+
+        let j: u64 = 0u64
+        while j < take {
+            let lf: LeafSpec = leaves[pos + j]
+            let off: u64 = bstart + ((j + 1u64) * EXTENT_ENTRY_LEN)
+            let raw_len: u16 = if lf.is_unwritten { lf.len + EXTENT_UNWRITTEN_THRESHOLD } else { lf.len }
+            let start_lo: u32 = (lf.phys_start & 0xFFFF_FFFFu64).to_u32()
+            let start_hi: u16 = ((lf.phys_start >> 32u64) & 0xFFFFu64).to_u16()
+            img.put_u32_le(off, lf.logical_block)
+            img.put_u16_le(off + 4u64, raw_len)
+            img.put_u16_le(off + 6u64, start_hi)
+            img.put_u32_le(off + 8u64, start_lo)
+            j += 1u64
+        }
+
+        if has_csum {
+            let csum_off: u64 = extent_checksum_offset(max_per_blk.to_u16())
+            let csum: u32 = compute_extent_block_checksum(csum_base, img.view_of()[bstart..bstart + bs], max_per_blk.to_u16())
+            img.put_u32_le(bstart + csum_off, csum)
+        }
+
+        child_blocks.push(leaf_blk)
+        child_first_lblks.push(leaves[pos].logical_block)
+        pos += take
+    }
+
+    let ccount: u64 = child_blocks.len()
+    if ccount > 4u64 {
+        fail .InvalidBuilderInput
+    }
+    put_u16_le_slice(mut i_block_out, 0u64, EXTENT_MAGIC)
+    put_u16_le_slice(mut i_block_out, 2u64, ccount.to_u16())
+    put_u16_le_slice(mut i_block_out, 4u64, 4u16)
+    put_u16_le_slice(mut i_block_out, 6u64, 1u16) // depth 1
+    put_u32_le_slice(mut i_block_out, 8u64, 0u32)
+
+    let ci: u64 = 0u64
+    while ci < ccount {
+        let off: u64 = (ci + 1u64) * EXTENT_ENTRY_LEN
+        let cblk: u64 = child_blocks[ci].to_u64()
+        put_u32_le_slice(mut i_block_out, off, child_first_lblks[ci])
+        put_u32_le_slice(mut i_block_out, off + 4u64, (cblk & 0xFFFF_FFFFu64).to_u32())
+        put_u16_le_slice(mut i_block_out, off + 8u64, ((cblk >> 32u64) & 0xFFFFu64).to_u16())
+        put_u16_le_slice(mut i_block_out, off + 10u64, 0u16)
+        ci += 1u64
+    }
+    extra_meta_blocks
+}
+
+@inline(always)
+priv fn put_u16_le_slice(mut s: [u8], off: u64, v: u16) {
+    s[off] = (v & 0xFFu16).to_u8()
+    s[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@inline(always)
+priv fn put_u32_le_slice(mut s: [u8], off: u64, v: u32) {
+    s[off] = (v & 0xFFu32).to_u8()
+    s[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    s[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    s[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Write a single inode record into the appropriate block group's inode table and compute its CRC32C.
+priv fn write_inode_record(
+    mut img: std.bytes.Bytes,
+    groups: [GroupLayout],
+    inodes_per_group: u32,
+    block_size: u32,
+    inode_size: u16,
+    has_csum: bool,
+    checksum_seed: u32,
+    inode_num: u32,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: u32,
+    links_count: u16,
+    blocks_512: u64,
+    flags: u32,
+    generation: u32,
+    i_block: [u8],
+) {
+    let idx0: u32 = inode_num - 1u32
+    let grp: u64 = (idx0 / inodes_per_group).to_u64()
+    let in_grp: u64 = (idx0 % inodes_per_group).to_u64()
+    let bs: u64 = block_size.to_u64()
+    let isz: u64 = inode_size.to_u64()
+    let base: u64 = (groups[grp].inode_table.to_u64() * bs) + (in_grp * isz)
+
+    img.put_u16_le(base + 0x00u64, mode)
+    img.put_u16_le(base + 0x02u64, (uid & 0xFFFFu32).to_u16())
+    img.put_u32_le(base + 0x04u64, (size & 0xFFFF_FFFFu64).to_u32())
+    img.put_u32_le(base + 0x08u64, mtime)
+    img.put_u32_le(base + 0x0Cu64, mtime)
+    img.put_u32_le(base + 0x10u64, mtime)
+    img.put_u32_le(base + 0x14u64, 0u32) // dtime
+    img.put_u16_le(base + 0x18u64, (gid & 0xFFFFu32).to_u16())
+    img.put_u16_le(base + 0x1Au64, links_count)
+    img.put_u32_le(base + 0x1Cu64, (blocks_512 & 0xFFFF_FFFFu64).to_u32())
+    img.put_u32_le(base + 0x20u64, flags)
+    img.copy_from_slice(base + INODE_I_BLOCK_OFFSET, i_block, 0u64, INODE_I_BLOCK_LEN)
+    img.put_u32_le(base + 0x64u64, generation)
+    img.put_u32_le(base + 0x6Cu64, ((size >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    img.put_u16_le(base + 0x74u64, ((blocks_512 >> 32u64) & 0xFFFFu64).to_u16())
+    img.put_u16_le(base + 0x78u64, ((uid >> 16u32) & 0xFFFFu32).to_u16())
+    img.put_u16_le(base + 0x7Au64, ((gid >> 16u32) & 0xFFFFu32).to_u16())
+
+    if isz >= 256u64 {
+        img.put_u16_le(base + INODE_EXTRA_ISIZE_OFFSET, 32u16)
+        img.put_u32_le(base + INODE_CRTIME_OFFSET, mtime)
+    }
+
+    if has_csum {
+        let csum: u32 = compute_inode_checksum(
+            checksum_seed,
+            inode_num,
+            generation,
+            img.view_of()[base..base + isz],
+        )
+        img.put_u16_le(base + INODE_CSUM_LO_OFFSET, (csum & 0xFFFFu32).to_u16())
+        img.put_u16_le(base + INODE_CSUM_HI_OFFSET, ((csum >> 16u32) & 0xFFFFu32).to_u16())
+    }
+}
+
+/// Estimate total data + metadata blocks needed so auto-sizing (`total_blocks == 0`) always succeeds.
+priv fn estimate_needed_blocks(b: Ext4ImageBuilder, bs: u64, has_csum: bool) -> u32 {
+    let usable_dir: u64 = if has_csum { bs - DIR_TAIL_LEN } else { bs }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.nodes.len() {
+        match b.nodes[i].kind {
+            .Directory { list_idx, .. } => {
+                let children: view Vec<DirChildSpec> = b.dir_lists[list_idx]
+                let bytes: u64 = 24u64 // "." (12) + ".." (12)
+                let c: u64 = 0u64
+                while c < children.len() {
+                    bytes += align4_u64(DIR_ENTRY_HEADER_LEN + children[c].name.len())
+                    c += 1u64
+                }
+                let dblks: u64 = (bytes + usable_dir - 1u64) / usable_dir
+                total += dblks + 2u64
+            }
+            .Regular { data, split_chunk_blocks, legacy_block_map } => {
+                let blks: u64 = if data.len() == 0u64 { 0u64 } else { (data.len() + bs - 1u64) / bs }
+                total += blks + 4u64
+                if split_chunk_blocks > 0u32 {
+                    // Add padding blocks between split extents + extent tree blocks.
+                    let chunks: u64 = (blks + split_chunk_blocks.to_u64() - 1u64) / split_chunk_blocks.to_u64()
+                    total += chunks + 4u64
+                }
+                if legacy_block_map && blks > 12u64 {
+                    total += 8u64
+                }
+            }
+            .Sparse { segments, .. } => {
+                let s: u64 = 0u64
+                while s < segments.len() {
+                    if segments[s].unwritten {
+                        total += segments[s].unwritten_blocks.to_u64()
+                    } else {
+                        let dlen: u64 = segments[s].data.len()
+                        total += if dlen == 0u64 { 1u64 } else { (dlen + bs - 1u64) / bs }
+                    }
+                    s += 1u64
+                }
+                total += 6u64
+            }
+            .Symlink { target } => {
+                if target.len() > FAST_SYMLINK_MAX_COMPAT_LEN {
+                    total += ((target.len() + bs - 1u64) / bs) + 2u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    total.to_u32()
+}
+
+/// Finalize and emit the complete ext4 image as a `Vec<u8>`.
+pub fn Ext4ImageBuilder.build(b: Ext4ImageBuilder) -> Vec<u8> fails { Ext4Error } {
+    let cfg: Ext4BuilderConfig = b.cfg
+    let .Some(log_bs) = log2_block_size(cfg.block_size) else {
+        fail .InvalidBuilderInput
+    }
+    let bs: u64 = cfg.block_size.to_u64()
+    let desc_size: u16 = if cfg.is_64bit { 64u16 } else { 32u16 }
+    let first_data_block: u32 = if cfg.block_size == 1024u32 { 1u32 } else { 0u32 }
+    let bgd_start_block: u32 = if cfg.block_size == 1024u32 { 2u32 } else { 1u32 }
+
+    let max_inode_used: u32 = if b.next_inode > 11u32 { b.next_inode - 1u32 } else { 10u32 }
+    let inodes_per_blk: u32 = cfg.block_size / cfg.inode_size.to_u32()
+
+    // Determine group count, inodes_per_group, and total_blocks.
+    let est_data: u32 = estimate_needed_blocks(b, bs, cfg.metadata_csum)
+    let inodes_per_group: u32 = if cfg.inodes_per_group > 0u32 {
+        cfg.inodes_per_group
+    } else {
+        let min_ino: u32 = max_inode_used + 8u32
+        let rounded: u32 = ((min_ino + inodes_per_blk - 1u32) / inodes_per_blk) * inodes_per_blk
+        if rounded < 16u32 { 16u32 } else { rounded }
+    }
+    if inodes_per_group > cfg.block_size * 8u32 {
+        fail .InvalidBuilderInput
+    }
+    let itable_blocks: u32 = ((inodes_per_group * cfg.inode_size.to_u32()) + cfg.block_size - 1u32) / cfg.block_size
+
+    let overhead_g0: u32 = bgd_start_block + 1u32 + 2u32 + itable_blocks
+    let total_blocks: u32 = if cfg.total_blocks > 0u32 {
+        cfg.total_blocks
+    } else {
+        let auto_total: u32 = overhead_g0 + est_data + 16u32
+        if auto_total < 64u32 { 64u32 } else { auto_total }
+    }
+    if total_blocks <= first_data_block {
+        fail .InvalidBuilderInput
+    }
+
+    let data_span: u32 = total_blocks - first_data_block
+    let max_bpg: u32 = cfg.block_size * 8u32
+    let blocks_per_group: u32 = if cfg.blocks_per_group > 0u32 {
+        cfg.blocks_per_group
+    } else {
+        if data_span <= max_bpg { data_span } else { max_bpg }
+    }
+    if blocks_per_group == 0u32 || blocks_per_group > max_bpg {
+        fail .InvalidBuilderInput
+    }
+
+    let num_groups: u32 = ((data_span + blocks_per_group - 1u32) / blocks_per_group)
+    let total_inodes: u32 = inodes_per_group * num_groups
+    if max_inode_used > total_inodes {
+        fail .InvalidBuilderInput
+    }
+    let bgd_per_block: u32 = cfg.block_size / desc_size.to_u32()
+    let bgd_blocks: u32 = (num_groups + bgd_per_block - 1u32) / bgd_per_block
+
+    // Build per-group layout descriptors.
+    let groups: Vec<GroupLayout> = []
+    let g: u32 = 0u32
+    while g < num_groups {
+        let g_first: u32 = first_data_block + (g * blocks_per_group)
+        let g_end_raw: u32 = g_first + blocks_per_group
+        let g_end: u32 = if g_end_raw > total_blocks { total_blocks } else { g_end_raw }
+        let meta_base: u32 = if g == 0u32 { bgd_start_block + bgd_blocks } else { g_first }
+        let bb: u32 = meta_base
+        let ib: u32 = meta_base + 1u32
+        let itab: u32 = meta_base + 2u32
+        let dstart: u32 = itab + itable_blocks
+        if dstart > g_end {
+            fail .InvalidBuilderInput
+        }
+        groups.push(GroupLayout {
+            first_block: g_first,
+            block_bitmap: bb,
+            inode_bitmap: ib,
+            inode_table: itab,
+            data_start: dstart,
+            end_block: g_end,
+            free_blocks: g_end - dstart,
+            free_inodes: inodes_per_group,
+            used_dirs: 0u32,
+        })
+        g += 1u32
+    }
+
+    let img_len: u64 = total_blocks.to_u64() * bs
+    let img: std.bytes.Bytes = std.bytes.Bytes.zeroed(img_len)
+
+    // Precompute checksum seed from UUID.
+    let checksum_seed: u32 = crc32c_raw(CRC32C_INIT, cfg.uuid)
+
+    let alloc: BlockAllocator = BlockAllocator {
+        next_block: groups[0u64].data_start,
+        groups,
+        cur_group: 0u64,
+        allocated: [],
+    }
+
+    // Mark group metadata blocks in block bitmaps and reserved inodes 1..=10 in group 0 inode bitmap.
+    let gi: u64 = 0u64
+    while gi < alloc.groups.len() {
+        let gl: GroupLayout = alloc.groups[gi]
+        let blk: u32 = gl.first_block
+        while blk < gl.data_start {
+            set_bitmap_bit(mut img, gl.block_bitmap, bs, blk - gl.first_block)
+            blk += 1u32
+        }
+        // Pad trailing bits beyond group end in last group.
+        let group_len: u32 = gl.end_block - gl.first_block
+        let pad_b: u32 = group_len
+        while pad_b < blocks_per_group {
+            set_bitmap_bit(mut img, gl.block_bitmap, bs, pad_b)
+            pad_b += 1u32
+        }
+        gi += 1u64
+    }
+    // Reserved inodes 1..=10 (bitmap indices 0..=9).
+    let ri: u32 = 0u32
+    while ri < 10u32 {
+        set_bitmap_bit(mut img, alloc.groups[0u64].inode_bitmap, bs, ri)
+        ri += 1u32
+    }
+    let g0_upd: GroupLayout = alloc.groups[0u64]
+    g0_upd.free_inodes -= 10u32
+    alloc.groups[0u64] = g0_upd
+
+    // Mark allocated user inodes (> 10) and count dirs per group.
+    let ni: u64 = 0u64
+    while ni < b.nodes.len() {
+        let ino: u32 = b.nodes[ni].inode_num
+        let idx0: u32 = ino - 1u32
+        let grp_idx: u64 = (idx0 / inodes_per_group).to_u64()
+        let bit_idx: u32 = idx0 % inodes_per_group
+        if ino > 10u32 {
+            set_bitmap_bit(mut img, alloc.groups[grp_idx].inode_bitmap, bs, bit_idx)
+            let gl_u: GroupLayout = alloc.groups[grp_idx]
+            gl_u.free_inodes -= 1u32
+            alloc.groups[grp_idx] = gl_u
+        }
+        if b.nodes[ni].kind is .Directory { .. } {
+            let gl_d: GroupLayout = alloc.groups[grp_idx]
+            gl_d.used_dirs += 1u32
+            alloc.groups[grp_idx] = gl_d
+        }
+        ni += 1u64
+    }
+
+    // Track whether any inode uses extents (superblock INCOMPAT_EXTENTS).
+    let any_extents: bool = false
+
+    // Serialize every node (directories, regular files, sparse files, symlinks).
+    let idx: u64 = 0u64
+    while idx < b.nodes.len() {
+        let node: view BuilderNode = b.nodes[idx]
+        let ino_num: u32 = node.inode_num
+        let gen: u32 = ino_num + 1u32
+        let csum_base: u32 = compute_inode_checksum_base(checksum_seed, ino_num, gen)
+        let i_block: [u8; 60] = [0u8; 60]
+
+        match node.kind {
+            .Directory { parent_idx, list_idx } => {
+                let children: view Vec<DirChildSpec> = b.dir_lists[list_idx]
+                any_extents = true
+                let usable: u64 = if cfg.metadata_csum { bs - DIR_TAIL_LEN } else { bs }
+                let dir_blocks: Vec<u32> = []
+                let cur_blk: u32 = alloc_blocks(mut alloc, 1u32)?
+                dir_blocks.push(cur_blk)
+                let cur_bstart: u64 = cur_blk.to_u64() * bs
+                let cur_off: u64 = 0u64
+                let prev_off: u64 = 0u64
+                let has_prev: bool = false
+
+                // Helper inline logic for "." and ".." followed by children.
+                // Entry 0: "."
+                img.put_u32_le(cur_bstart + 0u64, ino_num)
+                img.put_u16_le(cur_bstart + 4u64, 12u16)
+                img.set(cur_bstart + 6u64, 1u8)
+                img.set(cur_bstart + 7u64, FileType.to_dir_entry(.Directory))
+                img.set(cur_bstart + 8u64, 0x2Eu8)
+                cur_off = 12u64
+
+                // Entry 1: ".."
+                let parent_ino: u32 = b.nodes[parent_idx].inode_num
+                img.put_u32_le(cur_bstart + 12u64, parent_ino)
+                img.put_u16_le(cur_bstart + 16u64, 12u16)
+                img.set(cur_bstart + 18u64, 2u8)
+                img.set(cur_bstart + 19u64, FileType.to_dir_entry(.Directory))
+                img.set(cur_bstart + 20u64, 0x2Eu8)
+                img.set(cur_bstart + 21u64, 0x2Eu8)
+                prev_off = 12u64
+                cur_off = 24u64
+                has_prev = true
+
+                let subdirs_count: u16 = 0u16
+                let ci: u64 = 0u64
+                while ci < children.len() {
+                    let ch: view DirChildSpec = children[ci]
+                    let child_ino: u32 = b.nodes[ch.node_idx].inode_num
+                    if ch.file_type == .Directory {
+                        subdirs_count += 1u16
+                    }
+                    let nlen: u64 = ch.name.len()
+                    let need: u64 = align4_u64(DIR_ENTRY_HEADER_LEN + nlen)
+                    if cur_off + need > usable {
+                        // Close previous block: stretch last entry to `usable` and emit checksum tail.
+                        if has_prev {
+                            img.put_u16_le(cur_bstart + prev_off + 4u64, (usable - prev_off).to_u16())
+                        }
+                        if cfg.metadata_csum {
+                            let tail_off: u64 = cur_bstart + usable
+                            img.put_u32_le(tail_off + 0u64, 0u32)
+                            img.put_u16_le(tail_off + 4u64, DIR_TAIL_LEN.to_u16())
+                            img.set(tail_off + 6u64, 0u8)
+                            img.set(tail_off + 7u64, DIR_FILETYPE_CHECKSUM)
+                            let dcsum: u32 = compute_dir_leaf_checksum(csum_base, img.view_of()[cur_bstart..cur_bstart + bs])
+                            img.put_u32_le(tail_off + 8u64, dcsum)
+                        }
+                        cur_blk = alloc_blocks(mut alloc, 1u32)?
+                        dir_blocks.push(cur_blk)
+                        cur_bstart = cur_blk.to_u64() * bs
+                        cur_off = 0u64
+                        prev_off = 0u64
+                        has_prev = false
+                    }
+
+                    img.put_u32_le(cur_bstart + cur_off + 0u64, child_ino)
+                    img.put_u16_le(cur_bstart + cur_off + 4u64, need.to_u16())
+                    img.set(cur_bstart + cur_off + 6u64, nlen.to_u8())
+                    img.set(cur_bstart + cur_off + 7u64, FileType.to_dir_entry(ch.file_type))
+                    img.copy_from_slice(cur_bstart + cur_off + 8u64, ch.name.view_of(), 0u64, nlen)
+                    prev_off = cur_off
+                    cur_off += need
+                    has_prev = true
+                    ci += 1u64
+                }
+
+                // Finalize last directory block.
+                if has_prev {
+                    img.put_u16_le(cur_bstart + prev_off + 4u64, (usable - prev_off).to_u16())
+                }
+                if cfg.metadata_csum {
+                    let tail_off: u64 = cur_bstart + usable
+                    img.put_u32_le(tail_off + 0u64, 0u32)
+                    img.put_u16_le(tail_off + 4u64, DIR_TAIL_LEN.to_u16())
+                    img.set(tail_off + 6u64, 0u8)
+                    img.set(tail_off + 7u64, DIR_FILETYPE_CHECKSUM)
+                    let dcsum: u32 = compute_dir_leaf_checksum(csum_base, img.view_of()[cur_bstart..cur_bstart + bs])
+                    img.put_u32_le(tail_off + 8u64, dcsum)
+                }
+
+                // Coalesce contiguous directory blocks into extent leaves.
+                let leaves: Vec<LeafSpec> = coalesce_blocks_to_leaves(dir_blocks.view_of())
+                let meta_blks: u32 = write_extent_tree(
+                    mut img, mut alloc, cfg.block_size, cfg.metadata_csum, csum_base,
+                    leaves.view_of(), mut i_block,
+                )?
+                let total_dir_blks: u64 = dir_blocks.len() + meta_blks.to_u64()
+                let blocks_512: u64 = (total_dir_blks * bs) / 512u64
+                write_inode_record(
+                    mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                    cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                    S_IFDIR | node.mode_perms, node.uid, node.gid,
+                    dir_blocks.len() * bs, node.mtime, 2u16 + subdirs_count,
+                    blocks_512, INODE_FLAG_EXTENTS, gen, i_block,
+                )
+            }
+            .Regular { data, split_chunk_blocks, legacy_block_map } => {
+                let dlen: u64 = data.len()
+                let nblks: u32 = if dlen == 0u64 { 0u32 } else { ((dlen + bs - 1u64) / bs).to_u32() }
+
+                if legacy_block_map {
+                    // Legacy ext2/ext3 direct + single + double indirect block map (`!INODE_FLAG_EXTENTS`).
+                    let ptrs_per_blk: u32 = cfg.block_size / 4u32
+                    let data_blks: Vec<u32> = []
+                    if nblks > 0u32 {
+                        let first_b: u32 = alloc_blocks(mut alloc, nblks)?
+                        img.copy_from_slice(first_b.to_u64() * bs, data.view_of(), 0u64, dlen)
+                        let bi: u32 = 0u32
+                        while bi < nblks {
+                            data_blks.push(first_b + bi)
+                            bi += 1u32
+                        }
+                    }
+                    let extra_ind: u32 = write_legacy_block_map(
+                        mut img, mut alloc, cfg.block_size, ptrs_per_blk,
+                        data_blks.view_of(), mut i_block,
+                    )?
+                    let blocks_512: u64 = ((nblks + extra_ind).to_u64() * bs) / 512u64
+                    write_inode_record(
+                        mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                        cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                        S_IFREG | node.mode_perms, node.uid, node.gid,
+                        dlen, node.mtime, 1u16, blocks_512, 0u32, gen, i_block,
+                    )
+                } else {
+                    any_extents = true
+                    let leaves: Vec<LeafSpec> = []
+                    let data_alloc_count: u32 = 0u32
+                    if nblks > 0u32 {
+                        if split_chunk_blocks == 0u32 {
+                            let start_b: u32 = alloc_blocks(mut alloc, nblks)?
+                            img.copy_from_slice(start_b.to_u64() * bs, data.view_of(), 0u64, dlen)
+                            leaves.push(LeafSpec {
+                                logical_block: 0u32,
+                                phys_start: start_b.to_u64(),
+                                len: nblks.to_u16(),
+                                is_unwritten: false,
+                            })
+                            data_alloc_count = nblks
+                        } else {
+                            // Split into separate non-contiguous extents (with 1-block gap so extents stay distinct).
+                            let lblk: u32 = 0u32
+                            while lblk < nblks {
+                                let rem_b: u32 = nblks - lblk
+                                let chunk: u32 = if rem_b < split_chunk_blocks { rem_b } else { split_chunk_blocks }
+                                let phys: u32 = alloc_blocks(mut alloc, chunk)?
+                                let src_off: u64 = lblk.to_u64() * bs
+                                let copy_len: u64 = if dlen - src_off < chunk.to_u64() * bs {
+                                    dlen - src_off
+                                } else {
+                                    chunk.to_u64() * bs
+                                }
+                                img.copy_from_slice(phys.to_u64() * bs, data.view_of(), src_off, copy_len)
+                                leaves.push(LeafSpec {
+                                    logical_block: lblk,
+                                    phys_start: phys.to_u64(),
+                                    len: chunk.to_u16(),
+                                    is_unwritten: false,
+                                })
+                                data_alloc_count += chunk
+                                lblk += chunk
+                                if lblk < nblks {
+                                    // Reserve 1 separator block so physical addresses are genuinely non-contiguous.
+                                    let _ = alloc_blocks(mut alloc, 1u32)?
+                                }
+                            }
+                        }
+                    }
+                    let meta_blks: u32 = write_extent_tree(
+                        mut img, mut alloc, cfg.block_size, cfg.metadata_csum, csum_base,
+                        leaves.view_of(), mut i_block,
+                    )?
+                    let blocks_512: u64 = ((data_alloc_count + meta_blks).to_u64() * bs) / 512u64
+                    write_inode_record(
+                        mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                        cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                        S_IFREG | node.mode_perms, node.uid, node.gid,
+                        dlen, node.mtime, 1u16, blocks_512, INODE_FLAG_EXTENTS, gen, i_block,
+                    )
+                }
+            }
+            .Sparse { total_size, segments } => {
+                any_extents = true
+                let leaves: Vec<LeafSpec> = []
+                let data_alloc_count: u32 = 0u32
+                let si: u64 = 0u64
+                while si < segments.len() {
+                    let seg: view SparseSegment = segments[si]
+                    if seg.unwritten {
+                        if seg.unwritten_blocks == 0u16 || seg.unwritten_blocks >= EXTENT_UNWRITTEN_THRESHOLD {
+                            fail .InvalidBuilderInput
+                        }
+                        let phys: u32 = alloc_blocks(mut alloc, seg.unwritten_blocks.to_u32())?
+                        // Write non-zero junk in unwritten physical blocks so tests prove reader zeroes them!
+                        let bstart: u64 = phys.to_u64() * bs
+                        let k: u64 = 0u64
+                        let ubytes: u64 = seg.unwritten_blocks.to_u64() * bs
+                        while k < ubytes {
+                            img.set(bstart + k, 0xA5u8)
+                            k += 1u64
+                        }
+                        leaves.push(LeafSpec {
+                            logical_block: seg.logical_block,
+                            phys_start: phys.to_u64(),
+                            len: seg.unwritten_blocks,
+                            is_unwritten: true,
+                        })
+                        data_alloc_count += seg.unwritten_blocks.to_u32()
+                    } else {
+                        let slen: u64 = seg.data.len()
+                        let sblks: u32 = if slen == 0u64 { 1u32 } else { ((slen + bs - 1u64) / bs).to_u32() }
+                        let phys: u32 = alloc_blocks(mut alloc, sblks)?
+                        if slen > 0u64 {
+                            img.copy_from_slice(phys.to_u64() * bs, seg.data.view_of(), 0u64, slen)
+                        }
+                        leaves.push(LeafSpec {
+                            logical_block: seg.logical_block,
+                            phys_start: phys.to_u64(),
+                            len: sblks.to_u16(),
+                            is_unwritten: false,
+                        })
+                        data_alloc_count += sblks
+                    }
+                    si += 1u64
+                }
+                let meta_blks: u32 = write_extent_tree(
+                    mut img, mut alloc, cfg.block_size, cfg.metadata_csum, csum_base,
+                    leaves.view_of(), mut i_block,
+                )?
+                let blocks_512: u64 = ((data_alloc_count + meta_blks).to_u64() * bs) / 512u64
+                write_inode_record(
+                    mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                    cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                    S_IFREG | node.mode_perms, node.uid, node.gid,
+                    total_size, node.mtime, 1u16, blocks_512, INODE_FLAG_EXTENTS, gen, i_block,
+                )
+            }
+            .Symlink { target } => {
+                let tlen: u64 = target.len()
+                if tlen <= FAST_SYMLINK_MAX_COMPAT_LEN {
+                    // Fast inline symlink in i_block, no extents, 0 blocks.
+                    let ti: u64 = 0u64
+                    while ti < tlen {
+                        i_block[ti] = target[ti]
+                        ti += 1u64
+                    }
+                    write_inode_record(
+                        mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                        cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                        S_IFLNK | node.mode_perms, node.uid, node.gid,
+                        tlen, node.mtime, 1u16, 0u64, 0u32, gen, i_block,
+                    )
+                } else {
+                    // Block-backed symlink using extent tree.
+                    any_extents = true
+                    let tblks: u32 = ((tlen + bs - 1u64) / bs).to_u32()
+                    let phys: u32 = alloc_blocks(mut alloc, tblks)?
+                    img.copy_from_slice(phys.to_u64() * bs, target.view_of(), 0u64, tlen)
+                    let leaves: Vec<LeafSpec> = [LeafSpec {
+                        logical_block: 0u32,
+                        phys_start: phys.to_u64(),
+                        len: tblks.to_u16(),
+                        is_unwritten: false,
+                    }]
+                    let meta_blks: u32 = write_extent_tree(
+                        mut img, mut alloc, cfg.block_size, cfg.metadata_csum, csum_base,
+                        leaves.view_of(), mut i_block,
+                    )?
+                    let blocks_512: u64 = ((tblks + meta_blks).to_u64() * bs) / 512u64
+                    write_inode_record(
+                        mut img, alloc.groups.view_of(), inodes_per_group, cfg.block_size,
+                        cfg.inode_size, cfg.metadata_csum, checksum_seed, ino_num,
+                        S_IFLNK | node.mode_perms, node.uid, node.gid,
+                        tlen, node.mtime, 1u16, blocks_512, INODE_FLAG_EXTENTS, gen, i_block,
+                    )
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    // Mark all allocated data/metadata blocks in their respective block bitmaps.
+    let ai: u64 = 0u64
+    while ai < alloc.allocated.len() {
+        let blk: u32 = alloc.allocated[ai]
+        let rel: u32 = blk - first_data_block
+        let grp_idx: u64 = (rel / blocks_per_group).to_u64()
+        let bit_idx: u32 = rel % blocks_per_group
+        set_bitmap_bit(mut img, alloc.groups[grp_idx].block_bitmap, bs, bit_idx)
+        ai += 1u64
+    }
+
+    // Write Block Group Descriptors and sum totals for superblock.
+    let total_free_blocks: u64 = 0u64
+    let total_free_inodes: u32 = 0u32
+    let bg_i: u32 = 0u32
+    while bg_i < num_groups {
+        let gl: GroupLayout = alloc.groups[bg_i.to_u64()]
+        total_free_blocks += gl.free_blocks.to_u64()
+        total_free_inodes += gl.free_inodes
+
+        let off_blk: u64 = (bgd_start_block + (bg_i / bgd_per_block)).to_u64() * bs
+        let off_in: u64 = (bg_i % bgd_per_block).to_u64() * desc_size.to_u64()
+        let dbase: u64 = off_blk + off_in
+
+        img.put_u32_le(dbase + 0x00u64, gl.block_bitmap)
+        img.put_u32_le(dbase + 0x04u64, gl.inode_bitmap)
+        img.put_u32_le(dbase + 0x08u64, gl.inode_table)
+        img.put_u16_le(dbase + 0x0Cu64, (gl.free_blocks & 0xFFFFu32).to_u16())
+        img.put_u16_le(dbase + 0x0Eu64, (gl.free_inodes & 0xFFFFu32).to_u16())
+        img.put_u16_le(dbase + 0x10u64, (gl.used_dirs & 0xFFFFu32).to_u16())
+        img.put_u16_le(dbase + 0x12u64, BG_FLAG_INODE_ZEROED)
+
+        if cfg.is_64bit {
+            img.put_u32_le(dbase + 0x20u64, 0u32)
+            img.put_u32_le(dbase + 0x24u64, 0u32)
+            img.put_u32_le(dbase + 0x28u64, 0u32)
+            img.put_u16_le(dbase + 0x2Cu64, ((gl.free_blocks >> 16u32) & 0xFFFFu32).to_u16())
+            img.put_u16_le(dbase + 0x2Eu64, ((gl.free_inodes >> 16u32) & 0xFFFFu32).to_u16())
+            img.put_u16_le(dbase + 0x30u64, ((gl.used_dirs >> 16u32) & 0xFFFFu32).to_u16())
+        }
+
+        if cfg.metadata_csum {
+            let bcsum: u16 = compute_bgd_checksum(
+                checksum_seed,
+                bg_i,
+                img.view_of()[dbase..dbase + desc_size.to_u64()],
+            )
+            img.put_u16_le(dbase + BGD_CHECKSUM_OFFSET, bcsum)
+        }
+        bg_i += 1u32
+    }
+
+    // Write Superblock at offset 1024..2048.
+    let sb: u64 = SUPERBLOCK_OFFSET
+    let feat_incompat: u32 = INCOMPAT_FILETYPE
+    if any_extents {
+        feat_incompat = feat_incompat | INCOMPAT_EXTENTS
+    }
+    if cfg.is_64bit {
+        feat_incompat = feat_incompat | INCOMPAT_64BIT
+    }
+    if cfg.metadata_csum && cfg.csum_seed_in_sb {
+        feat_incompat = feat_incompat | INCOMPAT_CSUM_SEED
+    }
+
+    let feat_ro_compat: u32 = RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE
+    if cfg.inode_size >= 256u16 {
+        feat_ro_compat = feat_ro_compat | RO_COMPAT_EXTRA_ISIZE | RO_COMPAT_HUGE_FILE | RO_COMPAT_DIR_NLINK
+    }
+    if cfg.metadata_csum {
+        feat_ro_compat = feat_ro_compat | RO_COMPAT_METADATA_CSUM
+    }
+
+    img.put_u32_le(sb + 0x00u64, total_inodes)
+    img.put_u32_le(sb + 0x04u64, total_blocks)
+    img.put_u32_le(sb + 0x08u64, 0u32) // reserved blocks
+    img.put_u32_le(sb + 0x0Cu64, (total_free_blocks & 0xFFFF_FFFFu64).to_u32())
+    img.put_u32_le(sb + 0x10u64, total_free_inodes)
+    img.put_u32_le(sb + 0x14u64, first_data_block)
+    img.put_u32_le(sb + 0x18u64, log_bs)
+    img.put_u32_le(sb + 0x1Cu64, log_bs) // s_log_cluster_size
+    img.put_u32_le(sb + 0x20u64, blocks_per_group)
+    img.put_u32_le(sb + 0x24u64, blocks_per_group) // s_clusters_per_group
+    img.put_u32_le(sb + 0x28u64, inodes_per_group)
+    img.put_u32_le(sb + 0x2Cu64, cfg.default_timestamp) // mtime
+    img.put_u32_le(sb + 0x30u64, cfg.default_timestamp) // wtime
+    img.put_u16_le(sb + 0x34u64, 0u16) // mnt_count
+    img.put_u16_le(sb + 0x36u64, 0xFFFFu16) // max_mnt_count
+    img.put_u16_le(sb + 0x38u64, EXT4_MAGIC)
+    img.put_u16_le(sb + 0x3Au64, 1u16) // EXT4_VALID_FS
+    img.put_u16_le(sb + 0x3Cu64, 1u16) // EXT4_ERRORS_CONTINUE
+    img.put_u32_le(sb + 0x4Cu64, 1u32) // s_rev_level = EXT4_DYNAMIC_REV
+    img.put_u32_le(sb + 0x54u64, 11u32) // s_first_ino
+    img.put_u16_le(sb + 0x58u64, cfg.inode_size)
+    img.put_u16_le(sb + 0x5Au64, 0u16) // s_block_group_nr
+    img.put_u32_le(sb + 0x5Cu64, 0u32) // s_feature_compat
+    img.put_u32_le(sb + 0x60u64, feat_incompat)
+    img.put_u32_le(sb + 0x64u64, feat_ro_compat)
+    img.copy_from_slice(sb + 0x68u64, cfg.uuid, 0u64, 16u64)
+    img.copy_from_slice(sb + 0x78u64, cfg.volume_name, 0u64, 16u64)
+    img.put_u16_le(sb + 0xFEu64, desc_size)
+    img.put_u32_le(sb + 0x150u64, 0u32) // blocks_count_hi
+    img.put_u32_le(sb + 0x158u64, ((total_free_blocks >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+    if cfg.inode_size >= 256u16 {
+        img.put_u16_le(sb + 0x15Cu64, 32u16) // s_min_extra_isize
+        img.put_u16_le(sb + 0x15Eu64, 32u16) // s_want_extra_isize
+    }
+    if cfg.metadata_csum {
+        img.set(sb + 0x175u64, 1u8) // EXT4_CRC32C_CHKSUM
+        if cfg.csum_seed_in_sb {
+            img.put_u32_le(sb + 0x270u64, checksum_seed)
+        }
+        let sb_csum: u32 = crc32c_raw(CRC32C_INIT, img.view_of()[sb..sb + SB_CHECKSUM_OFFSET])
+        img.put_u32_le(sb + SB_CHECKSUM_OFFSET, sb_csum)
+    }
+
+    std.bytes.Bytes.into_vec(move img)
+}
+
+/// Coalesce a list of physical blocks (in logical order) into contiguous `LeafSpec` extents.
+priv fn coalesce_blocks_to_leaves(blocks: [u32]) -> Vec<LeafSpec> {
+    let leaves: Vec<LeafSpec> = []
+    let n: u64 = blocks.len()
+    if n == 0u64 {
+        return leaves
+    }
+    let run_l: u32 = 0u32
+    let run_p: u32 = blocks[0u64]
+    let run_len: u16 = 1u16
+    let i: u64 = 1u64
+    while i < n {
+        let p: u32 = blocks[i]
+        if p == run_p + run_len.to_u32() && run_len < EXTENT_UNWRITTEN_THRESHOLD {
+            run_len += 1u16
+        } else {
+            leaves.push(LeafSpec {
+                logical_block: run_l,
+                phys_start: run_p.to_u64(),
+                len: run_len,
+                is_unwritten: false,
+            })
+            run_l = i.to_u32()
+            run_p = p
+            run_len = 1u16
+        }
+        i += 1u64
+    }
+    leaves.push(LeafSpec {
+        logical_block: run_l,
+        phys_start: run_p.to_u64(),
+        len: run_len,
+        is_unwritten: false,
+    })
+    leaves
+}
+
+/// Populate a legacy ext2/ext3 direct + single + double indirect block map in `i_block_out[0..60]`.
+priv fn write_legacy_block_map(
+    mut img: std.bytes.Bytes,
+    mut alloc: BlockAllocator,
+    block_size: u32,
+    ptrs_per_blk: u32,
+    data_blocks: [u32],
+    mut i_block_out: [u8],
+) -> u32 fails { Ext4Error } {
+    let n: u32 = data_blocks.len().to_u32()
+    let bs: u64 = block_size.to_u64()
+    let meta_count: u32 = 0u32
+
+    // Direct pointers 0..12.
+    let d_end: u32 = if n < BLOCK_MAP_DIRECT_COUNT { n } else { BLOCK_MAP_DIRECT_COUNT }
+    let i: u32 = 0u32
+    while i < d_end {
+        put_u32_le_slice(mut i_block_out, i.to_u64() * 4u64, data_blocks[i.to_u64()])
+        i += 1u32
+    }
+    if n <= BLOCK_MAP_DIRECT_COUNT {
+        return 0u32
+    }
+
+    // Single indirect (slot 12).
+    let ind1: u32 = alloc_blocks(mut alloc, 1u32)?
+    meta_count += 1u32
+    put_u32_le_slice(mut i_block_out, 12u64 * 4u64, ind1)
+    let ind1_start: u64 = ind1.to_u64() * bs
+    let s1_cap: u32 = BLOCK_MAP_DIRECT_COUNT + ptrs_per_blk
+    let s1_end: u32 = if n < s1_cap { n } else { s1_cap }
+    let j: u32 = BLOCK_MAP_DIRECT_COUNT
+    while j < s1_end {
+        let slot: u64 = (j - BLOCK_MAP_DIRECT_COUNT).to_u64()
+        img.put_u32_le(ind1_start + (slot * 4u64), data_blocks[j.to_u64()])
+        j += 1u32
+    }
+    if n <= s1_cap {
+        return meta_count
+    }
+
+    // Double indirect (slot 13).
+    let ind2: u32 = alloc_blocks(mut alloc, 1u32)?
+    meta_count += 1u32
+    put_u32_le_slice(mut i_block_out, 13u64 * 4u64, ind2)
+    let ind2_start: u64 = ind2.to_u64() * bs
+    let rem_start: u32 = s1_cap
+    let rem: u32 = n - rem_start
+    let l1_needed: u32 = (rem + ptrs_per_blk - 1u32) / ptrs_per_blk
+    if l1_needed > ptrs_per_blk {
+        fail .InvalidBuilderInput
+    }
+    let l1_i: u32 = 0u32
+    while l1_i < l1_needed {
+        let l1_blk: u32 = alloc_blocks(mut alloc, 1u32)?
+        meta_count += 1u32
+        img.put_u32_le(ind2_start + (l1_i.to_u64() * 4u64), l1_blk)
+        let l1_start: u64 = l1_blk.to_u64() * bs
+        let base_idx: u32 = rem_start + (l1_i * ptrs_per_blk)
+        let take: u32 = if n - base_idx < ptrs_per_blk { n - base_idx } else { ptrs_per_blk }
+        let k: u32 = 0u32
+        while k < take {
+            img.put_u32_le(l1_start + (k.to_u64() * 4u64), data_blocks[(base_idx + k).to_u64()])
+            k += 1u32
+        }
+        l1_i += 1u32
+    }
+    meta_count
+}

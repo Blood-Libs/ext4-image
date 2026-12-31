@@ -1,0 +1,162 @@
+/// Linux ext4 Block Group Descriptors (32-byte classic and 64-byte `INCOMPAT_64BIT`),
+/// byte-offset resolution (standard and `INCOMPAT_META_BG`), and CRC32C checksum verification.
+namespace ext4_image
+
+/// Byte offset of `bg_checksum` inside a block group descriptor.
+pub const BGD_CHECKSUM_OFFSET: u64 = 0x1Eu64
+
+/// Block group descriptor flags (`bg_flags`).
+pub const BG_FLAG_INODE_UNINIT: u16 = 0x0001u16
+pub const BG_FLAG_BLOCK_UNINIT: u16 = 0x0002u16
+pub const BG_FLAG_INODE_ZEROED: u16 = 0x0004u16
+
+/// Parsed, validated block group descriptor (`32` bytes or `64` bytes when 64-bit).
+@derive(Copy, Eq, Show)
+pub struct BlockGroupDesc {
+    /// Zero-based block group index.
+    pub group_index: u32
+    /// Starting block of the block allocation bitmap (64-bit when `INCOMPAT_64BIT`).
+    pub block_bitmap: u64
+    /// Starting block of the inode allocation bitmap (64-bit when `INCOMPAT_64BIT`).
+    pub inode_bitmap: u64
+    /// Starting block of the inode table (64-bit when `INCOMPAT_64BIT`).
+    pub inode_table: u64
+    /// Free blocks count in this group (32-bit when `INCOMPAT_64BIT`).
+    pub free_blocks_count: u32
+    /// Free inodes count in this group (32-bit when `INCOMPAT_64BIT`).
+    pub free_inodes_count: u32
+    /// Directory count in this group (32-bit when `INCOMPAT_64BIT`).
+    pub used_dirs_count: u32
+    /// Descriptor flags (`BG_FLAG_*`).
+    pub flags: u16
+    /// Unused inode table entries count (`bg_itable_unused`).
+    pub itable_unused: u32
+    /// Stored 16-bit checksum (`bg_checksum` at offset `0x1E`).
+    pub checksum: u16
+}
+
+/// Compute the 16-bit `METADATA_CSUM` CRC32C for a block group descriptor.
+///
+/// Matches Linux `ext4_group_desc_csum` and `ext4-view`:
+/// `CRC32C(seed = checksum_seed, group_index_le32, desc[0..0x1E], 0u16_le, desc[0x20..desc_size]) & 0xFFFF`.
+pub fn compute_bgd_checksum(checksum_seed: u32, group_index: u32, desc: [u8]) -> u16 {
+    let c: Crc32c = Crc32c.with_seed(checksum_seed)
+    c.update_u32_le(group_index)
+    c.update(desc[0u64..BGD_CHECKSUM_OFFSET])
+    c.update_u16_le(0u16)
+    let after: u64 = BGD_CHECKSUM_OFFSET + 2u64
+    if desc.len() > after {
+        c.update(desc[after..desc.len()])
+    }
+    (c.finalize() & 0xFFFFu32).to_u16()
+}
+
+/// Compute the absolute byte offset within an ext4 image for block group descriptor `group_index`.
+pub fn bgd_byte_offset(sb: Superblock, group_index: u32) -> u64 fails { Ext4Error } {
+    if group_index >= sb.num_block_groups {
+        fail .GroupOutOfBounds { group: group_index }
+    }
+    let bs: u64 = sb.block_size.to_u64()
+    let dsz: u64 = sb.desc_size.to_u64()
+    let bgd_per_block: u64 = bs / dsz
+    if bgd_per_block == 0u64 {
+        fail .InvalidDescSize { desc_size: sb.desc_size }
+    }
+
+    let grp: u64 = group_index.to_u64()
+    let block_index: u64 = if sb.has_meta_bg() {
+        let meta_start: u64 = checked_mul_u64(sb.first_meta_bg.to_u64(), bgd_per_block)?
+        if grp < meta_start {
+            let start_blk: u64 = if sb.block_size == 1024u32 { 2u64 } else { 1u64 }
+            checked_add_u64(start_blk, grp / bgd_per_block)?
+        } else {
+            let meta_group_first: u64 = (grp / bgd_per_block) * bgd_per_block
+            let base: u64 = checked_mul_u64(meta_group_first, sb.blocks_per_group.to_u64())?
+            checked_add_u64(base, sb.first_data_block.to_u64())?
+        }
+    } else {
+        let start_blk: u64 = if sb.block_size == 1024u32 { 2u64 } else { 1u64 }
+        checked_add_u64(start_blk, grp / bgd_per_block)?
+    }
+
+    let offset_in_block: u64 = (grp % bgd_per_block) * dsz
+    let block_byte: u64 = checked_mul_u64(block_index, bs)?
+    checked_add_u64(block_byte, offset_in_block)?
+}
+
+/// Parse and verify a single `BlockGroupDesc` directly from an ext4 image buffer.
+pub fn BlockGroupDesc.parse(sb: Superblock, image: [u8], group_index: u32) -> BlockGroupDesc fails { Ext4Error } {
+    let start: u64 = bgd_byte_offset(sb, group_index)?
+    let dsz: u64 = sb.desc_size.to_u64()
+    let end: u64 = checked_add_u64(start, dsz)?
+    if end > image.len() {
+        fail .Truncated { needed: end, available: image.len() }
+    }
+    let raw: [u8] = image[start..end]
+
+    let bb_lo: u32 = std.bytes.load_u32_le(raw, 0x00u64)
+    let ib_lo: u32 = std.bytes.load_u32_le(raw, 0x04u64)
+    let it_lo: u32 = std.bytes.load_u32_le(raw, 0x08u64)
+    let fb_lo: u16 = std.bytes.load_u16_le(raw, 0x0Cu64)
+    let fi_lo: u16 = std.bytes.load_u16_le(raw, 0x0Eu64)
+    let ud_lo: u16 = std.bytes.load_u16_le(raw, 0x10u64)
+    let flags: u16 = std.bytes.load_u16_le(raw, 0x12u64)
+    let iu_lo: u16 = std.bytes.load_u16_le(raw, 0x1Cu64)
+    let bg_csum: u16 = std.bytes.load_u16_le(raw, BGD_CHECKSUM_OFFSET)
+
+    let block_bitmap: u64 = if sb.is_64bit() {
+        u64_from_hilo(std.bytes.load_u32_le(raw, 0x20u64), bb_lo)
+    } else {
+        bb_lo.to_u64()
+    }
+    let inode_bitmap: u64 = if sb.is_64bit() {
+        u64_from_hilo(std.bytes.load_u32_le(raw, 0x24u64), ib_lo)
+    } else {
+        ib_lo.to_u64()
+    }
+    let inode_table: u64 = if sb.is_64bit() {
+        u64_from_hilo(std.bytes.load_u32_le(raw, 0x28u64), it_lo)
+    } else {
+        it_lo.to_u64()
+    }
+    let free_blocks_count: u32 = if sb.is_64bit() {
+        u32_from_hilo(std.bytes.load_u16_le(raw, 0x2Cu64), fb_lo)
+    } else {
+        fb_lo.to_u32()
+    }
+    let free_inodes_count: u32 = if sb.is_64bit() {
+        u32_from_hilo(std.bytes.load_u16_le(raw, 0x2Eu64), fi_lo)
+    } else {
+        fi_lo.to_u32()
+    }
+    let used_dirs_count: u32 = if sb.is_64bit() {
+        u32_from_hilo(std.bytes.load_u16_le(raw, 0x30u64), ud_lo)
+    } else {
+        ud_lo.to_u32()
+    }
+    let itable_unused: u32 = if sb.is_64bit() {
+        u32_from_hilo(std.bytes.load_u16_le(raw, 0x32u64), iu_lo)
+    } else {
+        iu_lo.to_u32()
+    }
+
+    if sb.has_metadata_csum() {
+        let actual: u16 = compute_bgd_checksum(sb.checksum_seed, group_index, raw)
+        if actual != bg_csum {
+            fail .BadGroupDescChecksum { group: group_index, expected: bg_csum, actual }
+        }
+    }
+
+    BlockGroupDesc {
+        group_index,
+        block_bitmap,
+        inode_bitmap,
+        inode_table,
+        free_blocks_count,
+        free_inodes_count,
+        used_dirs_count,
+        flags,
+        itable_unused,
+        checksum: bg_csum,
+    }
+}

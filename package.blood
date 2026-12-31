@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation Linux ext4/ext3/ext2 filesystem image codec:
+/// superblock (`0xEF53`), 32B/64B block group descriptors, 128B/256B inodes,
+/// extent trees (`0xF30A`, depth 0..=5, O(log N) lookup, unwritten extents) plus
+/// legacy ext2/ext3 direct/indirect/double/triple block maps, fast and block
+/// symlinks, zero-copy directory iteration (`DirEntryIter`) and path resolution,
+/// Castagnoli CRC32C `METADATA_CSUM` verification across all structures, and a
+/// canonical `Ext4ImageBuilder` emitting spec-compliant `ext4-view`-compatible images.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ext4_image"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

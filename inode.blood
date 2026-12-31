@@ -1,0 +1,387 @@
+/// Linux ext4/ext3/ext2 Inodes (`128`B and `256`B), POSIX `FileType`, nanosecond
+/// `Timestamp`, fast-symlink detection, and `METADATA_CSUM` CRC32C verification.
+namespace ext4_image
+
+// ---------------------------------------------------------------------------
+// POSIX Mode Constants (`i_mode`)
+// ---------------------------------------------------------------------------
+
+pub const S_IFMT: u16 = 0xF000u16
+pub const S_IFIFO: u16 = 0x1000u16
+pub const S_IFCHR: u16 = 0x2000u16
+pub const S_IFDIR: u16 = 0x4000u16
+pub const S_IFBLK: u16 = 0x6000u16
+pub const S_IFREG: u16 = 0x8000u16
+pub const S_IFLNK: u16 = 0xA000u16
+pub const S_IFSOCK: u16 = 0xC000u16
+pub const S_PERMS_MASK: u16 = 0x0FFFu16
+
+// ---------------------------------------------------------------------------
+// Inode Flag Constants (`i_flags`)
+// ---------------------------------------------------------------------------
+
+pub const INODE_FLAG_IMMUTABLE: u32 = 0x0000_0010u32
+pub const INODE_FLAG_ENCRYPT: u32 = 0x0000_0800u32
+pub const INODE_FLAG_INDEX: u32 = 0x0000_1000u32
+pub const INODE_FLAG_HUGE_FILE: u32 = 0x0004_0000u32
+pub const INODE_FLAG_EXTENTS: u32 = 0x0008_0000u32
+pub const INODE_FLAG_VERITY: u32 = 0x0010_0000u32
+pub const INODE_FLAG_EA_INODE: u32 = 0x0020_0000u32
+pub const INODE_FLAG_INLINE_DATA: u32 = 0x1000_0000u32
+
+// ---------------------------------------------------------------------------
+// Inode On-Disk Offsets
+// ---------------------------------------------------------------------------
+
+pub const INODE_I_BLOCK_OFFSET: u64 = 0x28u64
+pub const INODE_I_BLOCK_LEN: u64 = 60u64
+pub const INODE_CSUM_LO_OFFSET: u64 = 0x7Cu64
+pub const INODE_EXTRA_ISIZE_OFFSET: u64 = 0x80u64
+pub const INODE_CSUM_HI_OFFSET: u64 = 0x82u64
+pub const INODE_CTIME_EXTRA_OFFSET: u64 = 0x84u64
+pub const INODE_MTIME_EXTRA_OFFSET: u64 = 0x88u64
+pub const INODE_ATIME_EXTRA_OFFSET: u64 = 0x8Cu64
+pub const INODE_CRTIME_OFFSET: u64 = 0x90u64
+pub const INODE_CRTIME_EXTRA_OFFSET: u64 = 0x94u64
+
+/// Maximum target length stored inline in `i_block` for fast symlinks compatible with `ext4-view`.
+pub const FAST_SYMLINK_MAX_COMPAT_LEN: u64 = 59u64
+
+// ---------------------------------------------------------------------------
+// FileType
+// ---------------------------------------------------------------------------
+
+/// POSIX / ext4 file type shared by `InodeView` and `DirEntryView`.
+@derive(Copy, Eq, Show)
+pub enum FileType {
+    /// Regular file (`S_IFREG`, dir entry type `1`).
+    Regular
+    /// Directory (`S_IFDIR`, dir entry type `2`).
+    Directory
+    /// Character device (`S_IFCHR`, dir entry type `3`).
+    CharDevice
+    /// Block device (`S_IFBLK`, dir entry type `4`).
+    BlockDevice
+    /// FIFO / named pipe (`S_IFIFO`, dir entry type `5`).
+    Fifo
+    /// Unix domain socket (`S_IFSOCK`, dir entry type `6`).
+    Socket
+    /// Symbolic link (`S_IFLNK`, dir entry type `7`).
+    Symlink
+    /// Unknown file type (dir entry type `0` on filesystems without `INCOMPAT_FILETYPE`).
+    Unknown
+}
+
+@inline(always)
+pub fn FileType.from_mode(mode: u16) -> Option<FileType> {
+    match mode & S_IFMT {
+        0x8000u16 => .Some(.Regular),
+        0x4000u16 => .Some(.Directory),
+        0x2000u16 => .Some(.CharDevice),
+        0x6000u16 => .Some(.BlockDevice),
+        0x1000u16 => .Some(.Fifo),
+        0xC000u16 => .Some(.Socket),
+        0xA000u16 => .Some(.Symlink),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn FileType.from_dir_entry(raw: u8) -> Option<FileType> {
+    match raw {
+        1u8 => .Some(.Regular),
+        2u8 => .Some(.Directory),
+        3u8 => .Some(.CharDevice),
+        4u8 => .Some(.BlockDevice),
+        5u8 => .Some(.Fifo),
+        6u8 => .Some(.Socket),
+        7u8 => .Some(.Symlink),
+        _ => .None,
+    }
+}
+
+@inline(always)
+pub fn FileType.to_dir_entry(ft: FileType) -> u8 {
+    match ft {
+        .Unknown => 0u8,
+        .Regular => 1u8,
+        .Directory => 2u8,
+        .CharDevice => 3u8,
+        .BlockDevice => 4u8,
+        .Fifo => 5u8,
+        .Socket => 6u8,
+        .Symlink => 7u8,
+    }
+}
+
+@inline(always)
+pub fn FileType.to_mode_bits(ft: FileType) -> u16 {
+    match ft {
+        .Regular => S_IFREG,
+        .Directory => S_IFDIR,
+        .CharDevice => S_IFCHR,
+        .BlockDevice => S_IFBLK,
+        .Fifo => S_IFIFO,
+        .Socket => S_IFSOCK,
+        .Symlink => S_IFLNK,
+        .Unknown => 0u16,
+    }
+}
+
+@inline(always)
+pub fn FileType.is_regular(ft: FileType) -> bool {
+    ft == .Regular
+}
+
+@inline(always)
+pub fn FileType.is_dir(ft: FileType) -> bool {
+    ft == .Directory
+}
+
+@inline(always)
+pub fn FileType.is_symlink(ft: FileType) -> bool {
+    ft == .Symlink
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp
+// ---------------------------------------------------------------------------
+
+/// Ext4 inode timestamp (seconds since Unix epoch + sub-second nanoseconds `0..1_000_000_000`).
+@derive(Copy, Eq, Show)
+pub struct Timestamp {
+    pub seconds: i64
+    pub nanoseconds: u32
+}
+
+/// Decode an ext4 timestamp from the base 32-bit seconds word and optional 32-bit `*_extra` word.
+pub fn Timestamp.from_raw(secs_raw: u32, extra: Option<u32>, inode_num: u32) -> Timestamp fails { Ext4Error } {
+    // Low 32 bits are signed two's-complement seconds; extra[0..2] extends to 34-bit epoch.
+    let base_i32: i32 = secs_raw.to_i32()
+    let secs: i64 = base_i32.to_i64()
+    let nsec: u32 = 0u32
+    if extra is .Some(ex) {
+        let hi_epoch: i64 = (ex & 0x3u32).to_i64() << 32i64
+        secs = secs + hi_epoch
+        nsec = ex >> 2u32
+        if nsec >= 1_000_000_000u32 {
+            fail .InvalidTimestamp { inode: inode_num }
+        }
+    }
+    Timestamp { seconds: secs, nanoseconds: nsec }
+}
+
+// ---------------------------------------------------------------------------
+// InodeView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view of a 128-byte or 256-byte ext4 inode.
+@derive(Copy, Eq, Show)
+pub struct InodeView {
+    /// 1-based inode number.
+    pub inode_num: u32
+    /// Raw POSIX `i_mode` (file type + permission bits).
+    pub mode: u16
+    /// Decoded file type from `i_mode & 0xF000`.
+    pub file_type: FileType
+    /// Lower 12 POSIX permission bits (`i_mode & 0o7777`).
+    pub permissions: u16
+    /// 32-bit owner UID (`l_i_uid_high << 16 | i_uid`).
+    pub uid: u32
+    /// 32-bit owner GID (`l_i_gid_high << 16 | i_gid`).
+    pub gid: u32
+    /// 64-bit byte size (`i_size_high << 32 | i_size_lo`).
+    pub size: u64
+    /// Hard link count (`i_links_count`).
+    pub links_count: u16
+    /// Allocated block count field (`i_blocks_lo` + `l_i_blocks_high` when `HUGE_FILE`).
+    pub blocks_count: u64
+    /// Inode flags (`i_flags`, e.g. `INODE_FLAG_EXTENTS = 0x80000`).
+    pub flags: u32
+    /// File version / generation number (`i_generation`, used in checksum base).
+    pub generation: u32
+    /// Last access timestamp.
+    pub atime: Timestamp
+    /// Last inode metadata change timestamp.
+    pub ctime: Timestamp
+    /// Last data modification timestamp.
+    pub mtime: Timestamp
+    /// Creation timestamp (`i_crtime` + `i_crtime_extra`), present on >= 152-byte inodes.
+    pub crtime: Option<Timestamp>
+    /// Stored 32-bit inode CRC32C checksum (`i_checksum_hi << 16 | l_i_checksum_lo`).
+    pub checksum: u32
+    /// Precomputed CRC32C base state (`seed` + `inode_num` LE + `generation` LE) for extents and dirs.
+    pub checksum_base_state: u32
+    /// Raw 60-byte `i_block` area (extent root, legacy block map, or fast symlink target).
+    pub i_block: [u8; 60]
+}
+
+@inline(always)
+pub fn InodeView.uses_extents(ino: InodeView) -> bool {
+    (ino.flags & INODE_FLAG_EXTENTS) != 0u32
+}
+
+@inline(always)
+pub fn InodeView.has_inline_data(ino: InodeView) -> bool {
+    (ino.flags & INODE_FLAG_INLINE_DATA) != 0u32
+}
+
+@inline(always)
+pub fn InodeView.has_htree(ino: InodeView) -> bool {
+    (ino.flags & INODE_FLAG_INDEX) != 0u32
+}
+
+@inline(always)
+pub fn InodeView.is_encrypted(ino: InodeView) -> bool {
+    (ino.flags & INODE_FLAG_ENCRYPT) != 0u32
+}
+
+/// Returns `true` if this symlink stores its target inline in `i_block`.
+///
+/// Targets `<= 59` bytes are always inline (matching `ext4-view`); a 60-byte symlink
+/// without `EXTENTS_FL` and with `blocks_count == 0` is also inline per Linux ext4.
+@inline(always)
+pub fn InodeView.is_fast_symlink(ino: InodeView) -> bool {
+    if ino.file_type != .Symlink || ino.size == 0u64 {
+        return false
+    }
+    if ino.size <= FAST_SYMLINK_MAX_COMPAT_LEN {
+        return true
+    }
+    ino.size <= INODE_I_BLOCK_LEN && !ino.uses_extents() && ino.blocks_count == 0u64
+}
+
+/// Total logical filesystem blocks spanned by `ino.size`, rounded up (max `u32::MAX`).
+pub fn InodeView.file_blocks_count(ino: InodeView, block_size: u32) -> u32 fails { Ext4Error } {
+    let blks: u64 = div_ceil_u64(ino.size, block_size.to_u64())?
+    if blks > std.u32.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    blks.to_u32()
+}
+
+/// Compute the CRC32C checksum base state for an inode (`seed`, `inode_num` LE, `generation` LE).
+@inline(always)
+pub fn compute_inode_checksum_base(checksum_seed: u32, inode_num: u32, generation: u32) -> u32 {
+    let c: Crc32c = Crc32c.with_seed(checksum_seed)
+    c.update_u32_le(inode_num)
+    c.update_u32_le(generation)
+    c.finalize()
+}
+
+/// Compute the full 32-bit `METADATA_CSUM` CRC32C for an on-disk inode slice (`>= 132` bytes).
+pub fn compute_inode_checksum(checksum_seed: u32, inode_num: u32, generation: u32, raw: [u8]) -> u32 {
+    let base: u32 = compute_inode_checksum_base(checksum_seed, inode_num, generation)
+    let c: Crc32c = Crc32c.with_seed(base)
+    c.update(raw[0u64..INODE_CSUM_LO_OFFSET])
+    c.update_u16_le(0u16)
+    c.update(raw[INODE_CSUM_LO_OFFSET + 2u64..INODE_CSUM_HI_OFFSET])
+    c.update_u16_le(0u16)
+    let tail_start: u64 = INODE_CSUM_HI_OFFSET + 2u64
+    if raw.len() > tail_start {
+        c.update(raw[tail_start..raw.len()])
+    }
+    c.finalize()
+}
+
+/// Parse and validate an `InodeView` from its raw on-disk slice (`raw.len() == sb.inode_size`).
+pub fn InodeView.parse(sb: Superblock, inode_num: u32, raw: [u8]) -> InodeView fails { Ext4Error } {
+    if inode_num == 0u32 {
+        fail .InvalidInodeNumber { inode: 0u32 }
+    }
+    if raw.len() < MIN_INODE_SIZE.to_u64() {
+        fail .Truncated { needed: MIN_INODE_SIZE.to_u64(), available: raw.len() }
+    }
+    if sb.has_metadata_csum() && raw.len() < MIN_CSUM_INODE_SIZE.to_u64() {
+        fail .Truncated { needed: MIN_CSUM_INODE_SIZE.to_u64(), available: raw.len() }
+    }
+
+    let i_mode: u16 = std.bytes.load_u16_le(raw, 0x00u64)
+    let .Some(file_type) = FileType.from_mode(i_mode) else {
+        fail .InvalidFileType { raw: i_mode }
+    }
+    let i_uid_lo: u16 = std.bytes.load_u16_le(raw, 0x02u64)
+    let i_size_lo: u32 = std.bytes.load_u32_le(raw, 0x04u64)
+    let i_atime_raw: u32 = std.bytes.load_u32_le(raw, 0x08u64)
+    let i_ctime_raw: u32 = std.bytes.load_u32_le(raw, 0x0Cu64)
+    let i_mtime_raw: u32 = std.bytes.load_u32_le(raw, 0x10u64)
+    let i_gid_lo: u16 = std.bytes.load_u16_le(raw, 0x18u64)
+    let i_links_count: u16 = std.bytes.load_u16_le(raw, 0x1Au64)
+    let i_blocks_lo: u32 = std.bytes.load_u32_le(raw, 0x1Cu64)
+    let i_flags: u32 = std.bytes.load_u32_le(raw, 0x20u64)
+    let i_generation: u32 = std.bytes.load_u32_le(raw, 0x64u64)
+    let i_size_high: u32 = std.bytes.load_u32_le(raw, 0x6Cu64)
+    let l_i_blocks_high: u16 = std.bytes.load_u16_le(raw, 0x74u64)
+    let l_i_uid_high: u16 = std.bytes.load_u16_le(raw, 0x78u64)
+    let l_i_gid_high: u16 = std.bytes.load_u16_le(raw, 0x7Au64)
+
+    let stored_csum: u32 = if sb.has_metadata_csum() {
+        let csum_lo: u16 = std.bytes.load_u16_le(raw, INODE_CSUM_LO_OFFSET)
+        let csum_hi: u16 = std.bytes.load_u16_le(raw, INODE_CSUM_HI_OFFSET)
+        u32_from_hilo(csum_hi, csum_lo)
+    } else {
+        0u32
+    }
+
+    let csum_base: u32 = compute_inode_checksum_base(sb.checksum_seed, inode_num, i_generation)
+
+    if sb.has_metadata_csum() {
+        let actual: u32 = compute_inode_checksum(sb.checksum_seed, inode_num, i_generation, raw)
+        if actual != stored_csum {
+            fail .BadInodeChecksum { inode: inode_num, expected: stored_csum, actual }
+        }
+    }
+
+    let has_extra_ts: bool = raw.len() >= INODE_CRTIME_EXTRA_OFFSET + 4u64
+    let atime_ex: Option<u32> = if has_extra_ts { .Some(std.bytes.load_u32_le(raw, INODE_ATIME_EXTRA_OFFSET)) } else { .None }
+    let ctime_ex: Option<u32> = if has_extra_ts { .Some(std.bytes.load_u32_le(raw, INODE_CTIME_EXTRA_OFFSET)) } else { .None }
+    let mtime_ex: Option<u32> = if has_extra_ts { .Some(std.bytes.load_u32_le(raw, INODE_MTIME_EXTRA_OFFSET)) } else { .None }
+
+    let atime: Timestamp = Timestamp.from_raw(i_atime_raw, atime_ex, inode_num)?
+    let ctime: Timestamp = Timestamp.from_raw(i_ctime_raw, ctime_ex, inode_num)?
+    let mtime: Timestamp = Timestamp.from_raw(i_mtime_raw, mtime_ex, inode_num)?
+    let crtime: Option<Timestamp> = if has_extra_ts {
+        let cr_raw: u32 = std.bytes.load_u32_le(raw, INODE_CRTIME_OFFSET)
+        let cr_ex: u32 = std.bytes.load_u32_le(raw, INODE_CRTIME_EXTRA_OFFSET)
+        .Some(Timestamp.from_raw(cr_raw, .Some(cr_ex), inode_num)?)
+    } else {
+        .None
+    }
+
+    let size: u64 = u64_from_hilo(i_size_high, i_size_lo)
+    let uid: u32 = u32_from_hilo(l_i_uid_high, i_uid_lo)
+    let gid: u32 = u32_from_hilo(l_i_gid_high, i_gid_lo)
+    let blocks_count: u64 = if (sb.feature_ro_compat & RO_COMPAT_HUGE_FILE) != 0u32 {
+        (l_i_blocks_high.to_u64() << 32u64) | i_blocks_lo.to_u64()
+    } else {
+        i_blocks_lo.to_u64()
+    }
+
+    let i_block: [u8; 60] = [0u8; 60]
+    let bi: u64 = 0u64
+    while bi < INODE_I_BLOCK_LEN {
+        i_block[bi] = raw[INODE_I_BLOCK_OFFSET + bi]
+        bi += 1u64
+    }
+
+    InodeView {
+        inode_num,
+        mode: i_mode,
+        file_type,
+        permissions: i_mode & S_PERMS_MASK,
+        uid,
+        gid,
+        size,
+        links_count: i_links_count,
+        blocks_count,
+        flags: i_flags,
+        generation: i_generation,
+        atime,
+        ctime,
+        mtime,
+        crtime,
+        checksum: stored_csum,
+        checksum_base_state: csum_base,
+        i_block,
+    }
+}

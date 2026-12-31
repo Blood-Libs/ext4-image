@@ -1,0 +1,323 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `Ext4View`, `read_inode`,
+/// `DirEntryIter`, `lookup_path`, `read_file_into`, `read_symlink_into`, and `CRC32C`
+/// verification, plus `std.Tape` property round-trip and zero-trap fuzz tests.
+namespace ext4_image
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_ext4_walk(image: [u8]) -> u64 fails { Ext4Error } {
+    let view: Ext4View = Ext4View.parse(image)?
+    let acc: u64 = view.superblock.blocks_count
+        ^ view.superblock.inodes_count.to_u64()
+        ^ view.superblock.checksum_seed.to_u64()
+
+    // Read root inode + iterate directory entries with 0 heap allocations.
+    let root: InodeView = view.read_root_inode()?
+    let it: DirEntryIter = view.read_dir(root)?
+    let scratch: [u8; 2048] = [0u8; 2048]
+
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        acc = (acc * 131u64) ^ entry.inode.to_u64() ^ entry.name.len()
+        if entry.is_dot_or_dotdot() {
+            continue
+        }
+        let child: InodeView = view.read_inode(entry.inode)?
+        acc = acc ^ child.size ^ child.permissions.to_u64()
+
+        if child.file_type == .Regular && child.size <= 2048u64 {
+            let n: u64 = view.read_file_into(child, mut scratch)?
+            acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..n]).to_u64()
+        } else if child.file_type == .Symlink && child.size <= 2048u64 {
+            let n: u64 = view.read_symlink_into(child, mut scratch)?
+            acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..n]).to_u64()
+        } else if child.file_type == .Directory {
+            let sub_it: DirEntryIter = view.read_dir(child)?
+            loop {
+                let .Some(se) = sub_it.next()? else { break }
+                acc = (acc * 37u64) ^ se.inode.to_u64()
+                if !se.is_dot_or_dotdot() {
+                    let s_ino: InodeView = view.read_inode(se.inode)?
+                    if s_ino.file_type == .Regular && s_ino.size <= 2048u64 {
+                        let sn: u64 = view.read_file_into(s_ino, mut scratch)?
+                        acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..sn]).to_u64()
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero-alloc path lookups (regular, nested, fast symlink, long block symlink).
+    let f1: InodeView = view.lookup_path_str("/sub/nested.bin")?
+    let n1: u64 = view.read_file_into(f1, mut scratch)?
+    acc = acc ^ n1
+
+    let f2: InodeView = view.lookup_path_str("/link_fast")?
+    let n2: u64 = view.read_file_into(f2, mut scratch)?
+    acc = acc ^ n2
+
+    let f3: InodeView = view.lookup_path_str("/link_long")?
+    let n3: u64 = view.read_file_into(f3, mut scratch)?
+    acc = acc ^ n3
+
+    acc
+}
+
+test "budget_zero_alloc_full_ext4_view_and_crc32c" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let _ = b.add_dir("/sub", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/very_long_target_directory_name_alpha", 0x01EDu16, 0u32, 0u32, 0u32)?
+    let _ = b.add_dir("/very_long_target_directory_name_alpha/beta_sub_folder", 0x01EDu16, 0u32, 0u32, 0u32)?
+
+    let p1: [u8] = "zero-alloc-root-file"
+    let p2: [u8] = "zero-alloc-nested-file-content-12345"
+    let p3: [u8] = "zero-alloc-long-symlink-destination"
+    let _ = b.add_file("/root.txt", p1, 0x01A4u16, 0u32, 0u32, 0u32)?
+    let _ = b.add_file("/sub/nested.bin", p2, 0x01A4u16, 0u32, 0u32, 0u32)?
+    let _ = b.add_file(
+        "/very_long_target_directory_name_alpha/beta_sub_folder/dest.dat",
+        p3, 0x01A4u16, 0u32, 0u32, 0u32,
+    )?
+    // Fast symlink (<= 59B) and long block symlink (>= 60B)
+    let _ = b.add_symlink("/link_fast", "/sub/nested.bin", 0u32, 0u32, 0u32)?
+    let _ = b.add_symlink(
+        "/link_long",
+        "/very_long_target_directory_name_alpha/beta_sub_folder/dest.dat",
+        0u32, 0u32, 0u32,
+    )?
+    // Sparse file with hole
+    let segs: Vec<SparseSegment> = [
+        SparseSegment { logical_block: 1u32, data: copy_bytes_vec(p1), unwritten: false, unwritten_blocks: 0u16 },
+    ]
+    let _ = b.add_sparse_file("/sparse.bin", 1500u64, move segs, 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    let img: Vec<u8> = b.build()?
+    let digest: u64 = zero_alloc_full_ext4_walk(img.view_of())?
+    assert digest != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_depth1_sparse_and_legacy_read(image: [u8]) -> u64 fails { Ext4Error } {
+    let v: Ext4View = Ext4View.parse(image)?
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let acc: u64 = 0u64
+
+    // 1. Depth-1 multi-extent file: stream with ExtentIter + read_file_range_into
+    let ino_d1: InodeView = v.lookup_path_str("/depth1.bin")?
+    let eit: ExtentIter = v.extents(ino_d1)?
+    loop {
+        let .Some(lf) = eit.next()? else { break }
+        acc = (acc * 31u64) ^ lf.start ^ lf.block.to_u64() ^ lf.len.to_u64()
+    }
+    let pos: u64 = 0u64
+    while pos < ino_d1.size {
+        let n: u64 = v.read_file_range_into(ino_d1, pos, mut scratch)?
+        if n == 0u64 { break }
+        acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..n]).to_u64()
+        pos += n
+    }
+
+    // 2. Sparse + unwritten file zero-alloc streaming read
+    let ino_sp: InodeView = v.lookup_path_str("/sparse_unw.bin")?
+    let sp_pos: u64 = 0u64
+    while sp_pos < ino_sp.size {
+        let n: u64 = v.read_file_range_into(ino_sp, sp_pos, mut scratch)?
+        if n == 0u64 { break }
+        acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..n]).to_u64()
+        sp_pos += n
+    }
+
+    // 3. Legacy ext2 direct + single indirect block map zero-alloc streaming read
+    let ino_leg: InodeView = v.lookup_path_str("/legacy.bin")?
+    let leg_pos: u64 = 0u64
+    while leg_pos < ino_leg.size {
+        let n: u64 = v.read_file_range_into(ino_leg, leg_pos, mut scratch)?
+        if n == 0u64 { break }
+        acc = acc ^ crc32c_raw(CRC32C_INIT, scratch[0u64..n]).to_u64()
+        leg_pos += n
+    }
+    acc
+}
+
+test "budget_zero_alloc_depth1_sparse_unwritten_and_legacy_blockmap" {
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(Ext4BuilderConfig.default_ext4())?
+    let d1: Vec<u8> = Vec.with_capacity<u8>(6400u64)
+    let i: u64 = 0u64
+    while i < 6400u64 {
+        d1.push(((i * 23u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let _ = b.add_multi_extent_file("/depth1.bin", d1.view_of(), 1u32, 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    let segs: Vec<SparseSegment> = [
+        SparseSegment { logical_block: 1u32, data: copy_bytes_vec("written-block"), unwritten: false, unwritten_blocks: 0u16 },
+        SparseSegment { logical_block: 2u32, data: [], unwritten: true, unwritten_blocks: 2u16 },
+    ]
+    let _ = b.add_sparse_file("/sparse_unw.bin", 5120u64, move segs, 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    // 15 KiB => 12 direct + 3 single-indirect blocks.
+    let leg: Vec<u8> = Vec.with_capacity<u8>(15_000u64)
+    let j: u64 = 0u64
+    while j < 15_000u64 {
+        leg.push(((j * 7u64 + 3u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    let _ = b.add_legacy_block_map_file("/legacy.bin", leg.view_of(), 0x01A4u16, 0u32, 0u32, 0u32)?
+
+    let img: Vec<u8> = b.build()?
+    let acc: u64 = zero_alloc_depth1_sparse_and_legacy_read(img.view_of())?
+    assert acc != 0u64
+}
+
+priv fn copy_bytes_vec(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Round-Trip Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_ext4_builder_view_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bs_opts: [u32; 3] = [1024u32, 2048u32, 4096u32]
+    for trial in 0u64..6u64 {
+        let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+        cfg.block_size = bs_opts[t.pick(3u64)]
+        cfg.metadata_csum = t.pick(2u64) == 0u64
+        cfg.csum_seed_in_sb = t.pick(2u64) == 0u64
+        cfg.is_64bit = t.pick(2u64) == 0u64
+        if !cfg.metadata_csum && t.pick(2u64) == 0u64 {
+            cfg.inode_size = 128u16
+        }
+
+        let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+        let _ = b.add_dir("/d", 0x01EDu16, 0u32, 0u32, 0u32)?
+
+        let nfiles: u64 = 1u64 + t.pick(4u64)
+        let payloads: Vec<Vec<u8>> = []
+        let fi: u64 = 0u64
+        while fi < nfiles {
+            let p: Vec<u8> = tape_bytes(mut t, 2600u64)
+            let path: str = "/d/f_$fi"
+            let mode: u16 = (0x0180u64 | t.pick(64u64)).to_u16()
+            let uid: u32 = t.pick(100_000u64).to_u32()
+            let gid: u32 = t.pick(100_000u64).to_u32()
+            if fi == 0u64 && p.len() > 0u64 && t.pick(2u64) == 0u64 {
+                let _ = b.add_multi_extent_file(path, p.view_of(), 1u32, mode, uid, gid, 0u32)?
+            } else {
+                let _ = b.add_file(path, p.view_of(), mode, uid, gid, 0u32)?
+            }
+            payloads.push(p)
+            fi += 1u64
+        }
+
+        let _ = b.add_symlink("/s_fast", "/d/f_0", 0u32, 0u32, 0u32)?
+        let img: Vec<u8> = b.build()?
+
+        let v: Ext4View = Ext4View.parse(img.view_of())?
+        assert v.superblock.block_size == cfg.block_size
+        assert v.superblock.has_metadata_csum() == cfg.metadata_csum
+
+        let check_i: u64 = 0u64
+        while check_i < nfiles {
+            let path: str = "/d/f_$check_i"
+            let ino: InodeView = v.lookup_path_str(path)?
+            let got: Vec<u8> = v.read_file(ino)?
+            assert slice_eq(got.view_of(), payloads[check_i].view_of())
+            check_i += 1u64
+        }
+
+        let sym_followed: InodeView = v.lookup_path_str("/s_fast")?
+        let sym_got: Vec<u8> = v.read_file(sym_followed)?
+        assert slice_eq(sym_got.view_of(), payloads[0u64].view_of())
+        let _ = trial
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Random Bytes & Mutated Valid Ext4 Images)
+// ---------------------------------------------------------------------------
+
+priv fn exercise_view_no_trap(raw: [u8]) {
+    let parsed: Result<Ext4View, Ext4Error> = try Ext4View.parse(raw)
+    let .Ok(v) = parsed else { return }
+
+    let root_res: Result<InodeView, Ext4Error> = try v.read_root_inode()
+    let .Ok(root) = root_res else { return }
+
+    let it_res: Result<DirEntryIter, Ext4Error> = try v.read_dir(root)
+    let .Ok(it) = it_res else { return }
+
+    let scratch: [u8; 512] = [0u8; 512]
+    let steps: u32 = 0u32
+    while steps < 16u32 {
+        steps += 1u32
+        let next_res: Result<Option<DirEntryView>, Ext4Error> = try it.next()
+        let .Ok(.Some(e)) = next_res else { break }
+        let child_res: Result<InodeView, Ext4Error> = try v.read_inode(e.inode)
+        let .Ok(ch) = child_res else { continue }
+        if ch.file_type == .Regular {
+            let _ = try v.read_file_range_into(ch, 0u64, mut scratch)
+        } else if ch.file_type == .Symlink {
+            let _ = try v.read_symlink_into(ch, mut scratch)
+        }
+    }
+    let _ = try v.lookup_path_str("/f")
+}
+
+test "fuzz_ext4_random_and_mutated_images_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1. Pure random buffers must never trap.
+    for _ in 0u64..8u64 {
+        let raw: Vec<u8> = tape_bytes(mut t, 2600u64)
+        exercise_view_no_trap(raw.view_of())
+    }
+
+    // 2. Mutated valid images (both with and without METADATA_CSUM) must never trap.
+    let cfg: Ext4BuilderConfig = Ext4BuilderConfig.default_ext4()
+    cfg.metadata_csum = false
+    let b: Ext4ImageBuilder = Ext4ImageBuilder.new(cfg)?
+    let _ = b.add_file("/f", "payload-for-fuzz-mutation", 0x01A4u16, 0u32, 0u32, 0u32)?
+    let _ = b.add_symlink("/l", "/f", 0u32, 0u32, 0u32)?
+    let base: Vec<u8> = b.build()?
+
+    for _ in 0u64..12u64 {
+        let mut_img: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let k: u64 = 0u64
+        while k < flips {
+            let pos: u64 = t.pick(mut_img.len())
+            mut_img[pos] = t.pick(256u64).to_u8()
+            k += 1u64
+        }
+        // Sometimes truncate too.
+        if t.pick(3u64) == 0u64 {
+            let cut: u64 = t.pick(mut_img.len())
+            exercise_view_no_trap(mut_img.view_of()[0u64..cut])
+        } else {
+            exercise_view_no_trap(mut_img.view_of())
+        }
+    }
+}

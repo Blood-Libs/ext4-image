@@ -1,0 +1,379 @@
+/// Linux ext4/ext3/ext2 Superblock (`offset 1024`, `1024` bytes, magic `0xEF53`) parser,
+/// feature flag bitmasks, and `METADATA_CSUM` CRC32C verification.
+namespace ext4_image
+
+/// Byte offset of the primary superblock from the start of an ext4 image.
+pub const SUPERBLOCK_OFFSET: u64 = 1024u64
+
+/// On-disk byte length of the ext4 superblock.
+pub const SUPERBLOCK_SIZE: u64 = 1024u64
+
+/// Required 16-bit little-endian magic signature (`s_magic` at offset `0x38`).
+pub const EXT4_MAGIC: u16 = 0xEF53u16
+
+/// Well-known inode number of the root directory `/`.
+pub const EXT4_ROOT_INODE: u32 = 2u32
+
+/// Minimum valid `s_inode_size` (classic ext2 inode size).
+pub const MIN_INODE_SIZE: u16 = 128u16
+
+/// Minimum `s_inode_size` required when `RO_COMPAT_METADATA_CSUM` is enabled (`i_checksum_hi` at `0x82..0x84`).
+pub const MIN_CSUM_INODE_SIZE: u16 = 132u16
+
+/// Maximum supported `s_log_block_size` (`6` => `65536` bytes = 64 KiB).
+pub const MAX_LOG_BLOCK_SIZE: u32 = 6u32
+
+/// Byte offset of `s_checksum` inside the 1024-byte superblock.
+pub const SB_CHECKSUM_OFFSET: u64 = 0x3FCu64
+
+// ---------------------------------------------------------------------------
+// Compatible Feature Flags (`s_feature_compat`)
+// ---------------------------------------------------------------------------
+
+pub const COMPAT_DIR_PREALLOC: u32 = 0x0001u32
+pub const COMPAT_IMAGIC_INODES: u32 = 0x0002u32
+pub const COMPAT_HAS_JOURNAL: u32 = 0x0004u32
+pub const COMPAT_EXT_ATTR: u32 = 0x0008u32
+pub const COMPAT_RESIZE_INODE: u32 = 0x0010u32
+pub const COMPAT_DIR_INDEX: u32 = 0x0020u32
+pub const COMPAT_SPARSE_SUPER2: u32 = 0x0200u32
+
+// ---------------------------------------------------------------------------
+// Incompatible Feature Flags (`s_feature_incompat`)
+// ---------------------------------------------------------------------------
+
+pub const INCOMPAT_COMPRESSION: u32 = 0x0001u32
+pub const INCOMPAT_FILETYPE: u32 = 0x0002u32
+pub const INCOMPAT_RECOVER: u32 = 0x0004u32
+pub const INCOMPAT_JOURNAL_DEV: u32 = 0x0008u32
+pub const INCOMPAT_META_BG: u32 = 0x0010u32
+pub const INCOMPAT_EXTENTS: u32 = 0x0040u32
+pub const INCOMPAT_64BIT: u32 = 0x0080u32
+pub const INCOMPAT_MMP: u32 = 0x0100u32
+pub const INCOMPAT_FLEX_BG: u32 = 0x0200u32
+pub const INCOMPAT_EA_INODE: u32 = 0x0400u32
+pub const INCOMPAT_DIRDATA: u32 = 0x1000u32
+pub const INCOMPAT_CSUM_SEED: u32 = 0x2000u32
+pub const INCOMPAT_LARGEDIR: u32 = 0x4000u32
+pub const INCOMPAT_INLINE_DATA: u32 = 0x8000u32
+pub const INCOMPAT_ENCRYPT: u32 = 0x0001_0000u32
+
+/// Bitmask of all recognized ext4 incompatible feature bits.
+priv const INCOMPAT_KNOWN_MASK: u32 = INCOMPAT_COMPRESSION
+    | INCOMPAT_FILETYPE
+    | INCOMPAT_RECOVER
+    | INCOMPAT_JOURNAL_DEV
+    | INCOMPAT_META_BG
+    | INCOMPAT_EXTENTS
+    | INCOMPAT_64BIT
+    | INCOMPAT_MMP
+    | INCOMPAT_FLEX_BG
+    | INCOMPAT_EA_INODE
+    | INCOMPAT_DIRDATA
+    | INCOMPAT_CSUM_SEED
+    | INCOMPAT_LARGEDIR
+    | INCOMPAT_INLINE_DATA
+    | INCOMPAT_ENCRYPT
+
+/// Incompatible features that cannot be read cleanly by a pure read-only view.
+priv const INCOMPAT_DISALLOWED_MASK: u32 = INCOMPAT_COMPRESSION
+    | INCOMPAT_JOURNAL_DEV
+    | INCOMPAT_MMP
+    | INCOMPAT_EA_INODE
+    | INCOMPAT_DIRDATA
+    | INCOMPAT_LARGEDIR
+    | INCOMPAT_INLINE_DATA
+
+// ---------------------------------------------------------------------------
+// Read-Only Compatible Feature Flags (`s_feature_ro_compat`)
+// ---------------------------------------------------------------------------
+
+pub const RO_COMPAT_SPARSE_SUPER: u32 = 0x0001u32
+pub const RO_COMPAT_LARGE_FILE: u32 = 0x0002u32
+pub const RO_COMPAT_BTREE_DIR: u32 = 0x0004u32
+pub const RO_COMPAT_HUGE_FILE: u32 = 0x0008u32
+pub const RO_COMPAT_GDT_CSUM: u32 = 0x0010u32
+pub const RO_COMPAT_DIR_NLINK: u32 = 0x0020u32
+pub const RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040u32
+pub const RO_COMPAT_HAS_SNAPSHOT: u32 = 0x0080u32
+pub const RO_COMPAT_QUOTA: u32 = 0x0100u32
+pub const RO_COMPAT_BIGALLOC: u32 = 0x0200u32
+pub const RO_COMPAT_METADATA_CSUM: u32 = 0x0400u32
+pub const RO_COMPAT_REPLICA: u32 = 0x0800u32
+pub const RO_COMPAT_READONLY: u32 = 0x1000u32
+pub const RO_COMPAT_PROJECT: u32 = 0x2000u32
+pub const RO_COMPAT_VERITY: u32 = 0x8000u32
+pub const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x0001_0000u32
+
+// ---------------------------------------------------------------------------
+// Superblock Struct & Parsing
+// ---------------------------------------------------------------------------
+
+/// Parsed, validated Linux ext4/ext3/ext2 superblock.
+@derive(Copy, Eq, Show)
+pub struct Superblock {
+    /// Total inode count (`s_inodes_count`).
+    pub inodes_count: u32
+    /// Total block count (`s_blocks_count_lo` | `s_blocks_count_hi << 32` when 64-bit).
+    pub blocks_count: u64
+    /// Free block count (`s_free_blocks_count_lo` | `s_free_blocks_count_hi << 32` when 64-bit).
+    pub free_blocks_count: u64
+    /// Free inode count (`s_free_inodes_count`).
+    pub free_inodes_count: u32
+    /// Index of the first data block (`1` for 1 KiB blocks, `0` for >= 2 KiB blocks).
+    pub first_data_block: u32
+    /// Raw `s_log_block_size` (`block_size = 1024 << log_block_size`).
+    pub log_block_size: u32
+    /// Filesystem block size in bytes (`1024`, `2048`, `4096`, `8192`, `16384`, `32768`, `65536`).
+    pub block_size: u32
+    /// Blocks per block group (`s_blocks_per_group`).
+    pub blocks_per_group: u32
+    /// Inodes per block group (`s_inodes_per_group`).
+    pub inodes_per_group: u32
+    /// Computed total number of block groups.
+    pub num_block_groups: u32
+    /// Filesystem revision level (`s_rev_level`: `0` = original, `1` = dynamic).
+    pub rev_level: u32
+    /// First non-reserved inode (`s_first_ino`, typically `11`).
+    pub first_ino: u32
+    /// Inode record size in bytes (`128` for rev 0, or `s_inode_size`, typically `256`).
+    pub inode_size: u16
+    /// Block group descriptor size in bytes (`32` for 32-bit, `>= 64` for 64-bit).
+    pub desc_size: u16
+    /// First meta block group (`s_first_meta_bg`, used when `INCOMPAT_META_BG` is set).
+    pub first_meta_bg: u32
+    /// Compatible feature flags (`s_feature_compat`).
+    pub feature_compat: u32
+    /// Incompatible feature flags (`s_feature_incompat`).
+    pub feature_incompat: u32
+    /// Read-only compatible feature flags (`s_feature_ro_compat`).
+    pub feature_ro_compat: u32
+    /// 128-bit filesystem UUID (`s_uuid` at `0x68..0x78`).
+    pub uuid: [u8; 16]
+    /// 16-byte NUL-padded volume label (`s_volume_name` at `0x78..0x88`).
+    pub volume_name: [u8; 16]
+    /// Journal inode number (`s_journal_inum` at `0xE0`).
+    pub journal_inum: u32
+    /// HTree directory hash seed (`s_hash_seed` at `0xEC..0xFC`).
+    pub htree_hash_seed: [u32; 4]
+    /// Effective CRC32C metadata checksum seed (`s_checksum_seed` or `CRC32C(0xFFFF_FFFF, uuid)`).
+    pub checksum_seed: u32
+    /// Stored superblock checksum (`s_checksum` at `0x3FC`).
+    pub checksum: u32
+}
+
+@inline(always)
+pub fn Superblock.has_metadata_csum(sb: Superblock) -> bool {
+    (sb.feature_ro_compat & RO_COMPAT_METADATA_CSUM) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.is_64bit(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_64BIT) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_extents(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_EXTENTS) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_filetype(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_FILETYPE) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_flex_bg(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_FLEX_BG) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_meta_bg(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_META_BG) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_csum_seed(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_CSUM_SEED) != 0u32
+}
+
+@inline(always)
+pub fn Superblock.has_encrypt(sb: Superblock) -> bool {
+    (sb.feature_incompat & INCOMPAT_ENCRYPT) != 0u32
+}
+
+/// Number of non-NUL prefix bytes in `sb.volume_name` (`0..=16`).
+pub fn Superblock.volume_name_len(sb: Superblock) -> u64 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if sb.volume_name[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    16u64
+}
+
+/// Parse and validate a 1024-byte superblock slice (taken from offset `1024..2048` of an image).
+pub fn Superblock.parse(bytes: [u8]) -> Superblock fails { Ext4Error } {
+    if bytes.len() < SUPERBLOCK_SIZE {
+        fail .Truncated { needed: SUPERBLOCK_SIZE, available: bytes.len() }
+    }
+
+    let s_magic: u16 = std.bytes.load_u16_le(bytes, 0x38u64)
+    if s_magic != EXT4_MAGIC {
+        fail .InvalidMagic { found: s_magic }
+    }
+
+    let s_inodes_count: u32 = std.bytes.load_u32_le(bytes, 0x00u64)
+    let s_blocks_count_lo: u32 = std.bytes.load_u32_le(bytes, 0x04u64)
+    let s_free_blocks_count_lo: u32 = std.bytes.load_u32_le(bytes, 0x0Cu64)
+    let s_free_inodes_count: u32 = std.bytes.load_u32_le(bytes, 0x10u64)
+    let s_first_data_block: u32 = std.bytes.load_u32_le(bytes, 0x14u64)
+    let s_log_block_size: u32 = std.bytes.load_u32_le(bytes, 0x18u64)
+    let s_blocks_per_group: u32 = std.bytes.load_u32_le(bytes, 0x20u64)
+    let s_inodes_per_group: u32 = std.bytes.load_u32_le(bytes, 0x28u64)
+    let s_rev_level: u32 = std.bytes.load_u32_le(bytes, 0x4Cu64)
+    let s_first_ino: u32 = if s_rev_level == 0u32 { 11u32 } else { std.bytes.load_u32_le(bytes, 0x54u64) }
+    let s_inode_size_raw: u16 = if s_rev_level == 0u32 { 128u16 } else { std.bytes.load_u16_le(bytes, 0x58u64) }
+    let s_feature_compat: u32 = std.bytes.load_u32_le(bytes, 0x5Cu64)
+    let s_feature_incompat: u32 = std.bytes.load_u32_le(bytes, 0x60u64)
+    let s_feature_ro_compat: u32 = std.bytes.load_u32_le(bytes, 0x64u64)
+    let s_journal_inum: u32 = std.bytes.load_u32_le(bytes, 0xE0u64)
+    let s_desc_size_raw: u16 = std.bytes.load_u16_le(bytes, 0xFEu64)
+    let s_first_meta_bg: u32 = std.bytes.load_u32_le(bytes, 0x104u64)
+    let s_blocks_count_hi: u32 = std.bytes.load_u32_le(bytes, 0x150u64)
+    let s_free_blocks_count_hi: u32 = std.bytes.load_u32_le(bytes, 0x158u64)
+    let s_checksum_seed: u32 = std.bytes.load_u32_le(bytes, 0x270u64)
+    let s_checksum: u32 = std.bytes.load_u32_le(bytes, SB_CHECKSUM_OFFSET)
+
+    if s_log_block_size > MAX_LOG_BLOCK_SIZE {
+        fail .InvalidBlockSize { log_block_size: s_log_block_size }
+    }
+    let block_size: u32 = 1024u32 << s_log_block_size
+
+    // Check unknown or disallowed incompatible features.
+    let unknown_incompat: u32 = s_feature_incompat & (0xFFFF_FFFFu32 ^ INCOMPAT_KNOWN_MASK)
+    if unknown_incompat != 0u32 {
+        fail .UnsupportedIncompatFeatures { bits: unknown_incompat }
+    }
+    let disallowed_incompat: u32 = s_feature_incompat & INCOMPAT_DISALLOWED_MASK
+    if disallowed_incompat != 0u32 {
+        fail .UnsupportedIncompatFeatures { bits: disallowed_incompat }
+    }
+
+    let is_64: bool = (s_feature_incompat & INCOMPAT_64BIT) != 0u32
+    let blocks_count: u64 = if is_64 {
+        u64_from_hilo(s_blocks_count_hi, s_blocks_count_lo)
+    } else {
+        s_blocks_count_lo.to_u64()
+    }
+    let free_blocks_count: u64 = if is_64 {
+        u64_from_hilo(s_free_blocks_count_hi, s_free_blocks_count_lo)
+    } else {
+        s_free_blocks_count_lo.to_u64()
+    }
+
+    if s_first_data_block.to_u64() > blocks_count {
+        fail .InvalidFirstDataBlock { first_data_block: s_first_data_block }
+    }
+    if s_blocks_per_group == 0u32 {
+        fail .InvalidBlocksPerGroup
+    }
+    if s_inodes_per_group == 0u32 {
+        fail .InvalidInodesPerGroup
+    }
+
+    let num_data_blocks: u64 = blocks_count - s_first_data_block.to_u64()
+    let num_groups_u64: u64 = div_ceil_u64(num_data_blocks, s_blocks_per_group.to_u64())?
+    if num_groups_u64 == 0u64 || num_groups_u64 > std.u32.MAX.to_u64() {
+        fail .TooManyBlockGroups
+    }
+    let num_block_groups: u32 = num_groups_u64.to_u32()
+
+    let desc_size: u16 = if is_64 {
+        if s_desc_size_raw < 64u16 || s_desc_size_raw.to_u32() > block_size {
+            fail .InvalidDescSize { desc_size: s_desc_size_raw }
+        }
+        s_desc_size_raw
+    } else {
+        32u16
+    }
+
+    let has_csum: bool = (s_feature_ro_compat & RO_COMPAT_METADATA_CSUM) != 0u32
+    if s_inode_size_raw < MIN_INODE_SIZE || s_inode_size_raw.to_u32() > block_size {
+        fail .InvalidInodeSize { inode_size: s_inode_size_raw }
+    }
+    if has_csum && s_inode_size_raw < MIN_CSUM_INODE_SIZE {
+        fail .InvalidInodeSize { inode_size: s_inode_size_raw }
+    }
+
+    // Verify superblock metadata checksum over bytes 0x000..0x3FC.
+    if has_csum {
+        let actual_csum: u32 = crc32c_raw(CRC32C_INIT, bytes[0u64..SB_CHECKSUM_OFFSET])
+        if actual_csum != s_checksum {
+            fail .BadSuperblockChecksum { expected: s_checksum, actual: actual_csum }
+        }
+    }
+
+    let uuid: [u8; 16] = [
+        bytes[0x68u64], bytes[0x69u64], bytes[0x6Au64], bytes[0x6Bu64],
+        bytes[0x6Cu64], bytes[0x6Du64], bytes[0x6Eu64], bytes[0x6Fu64],
+        bytes[0x70u64], bytes[0x71u64], bytes[0x72u64], bytes[0x73u64],
+        bytes[0x74u64], bytes[0x75u64], bytes[0x76u64], bytes[0x77u64],
+    ]
+    let volume_name: [u8; 16] = [
+        bytes[0x78u64], bytes[0x79u64], bytes[0x7Au64], bytes[0x7Bu64],
+        bytes[0x7Cu64], bytes[0x7Du64], bytes[0x7Eu64], bytes[0x7Fu64],
+        bytes[0x80u64], bytes[0x81u64], bytes[0x82u64], bytes[0x83u64],
+        bytes[0x84u64], bytes[0x85u64], bytes[0x86u64], bytes[0x87u64],
+    ]
+    let htree_hash_seed: [u32; 4] = [
+        std.bytes.load_u32_le(bytes, 0xECu64),
+        std.bytes.load_u32_le(bytes, 0xF0u64),
+        std.bytes.load_u32_le(bytes, 0xF4u64),
+        std.bytes.load_u32_le(bytes, 0xF8u64),
+    ]
+
+    let checksum_seed: u32 = if (s_feature_incompat & INCOMPAT_CSUM_SEED) != 0u32 {
+        s_checksum_seed
+    } else {
+        crc32c_raw(CRC32C_INIT, bytes[0x68u64..0x78u64])
+    }
+
+    Superblock {
+        inodes_count: s_inodes_count,
+        blocks_count,
+        free_blocks_count,
+        free_inodes_count: s_free_inodes_count,
+        first_data_block: s_first_data_block,
+        log_block_size: s_log_block_size,
+        block_size,
+        blocks_per_group: s_blocks_per_group,
+        inodes_per_group: s_inodes_per_group,
+        num_block_groups,
+        rev_level: s_rev_level,
+        first_ino: s_first_ino,
+        inode_size: s_inode_size_raw,
+        desc_size,
+        first_meta_bg: s_first_meta_bg,
+        feature_compat: s_feature_compat,
+        feature_incompat: s_feature_incompat,
+        feature_ro_compat: s_feature_ro_compat,
+        uuid,
+        volume_name,
+        journal_inum: s_journal_inum,
+        htree_hash_seed,
+        checksum_seed,
+        checksum: s_checksum,
+    }
+}
+
+/// Parse and validate the primary superblock directly from an ext4 image buffer (`1024..2048`).
+pub fn Superblock.parse_from_image(image: [u8]) -> Superblock fails { Ext4Error } {
+    let needed: u64 = SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE
+    if image.len() < needed {
+        fail .Truncated { needed, available: image.len() }
+    }
+    Superblock.parse(image[SUPERBLOCK_OFFSET..needed])?
+}

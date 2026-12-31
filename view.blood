@@ -1,0 +1,540 @@
+/// Zero-allocation read-only Linux ext4/ext3/ext2 filesystem image view (`Ext4View`).
+///
+/// Provides `@derive(Copy)` zero-alloc access over a raw `[u8]` image slice:
+/// - Superblock + full block group descriptor validation (`Ext4View.parse`)
+/// - Inode loading with CRC32C verification (`read_inode`, `read_root_inode`)
+/// - Directory iteration (`read_dir`, `lookup_child`)
+/// - Path resolution with `.`, `..`, duplicate separators, and symlink following (`lookup_path`, `lookup_path_nofollow`)
+/// - Zero-alloc file & symlink reading (`read_file_into`, `read_file_range_into`, `read_symlink_into`)
+/// - Convenience allocating wrappers (`read_file`, `read_symlink`)
+namespace ext4_image
+
+/// Maximum symlink expansions allowed during a single `lookup_path` call (matches Linux / `ext4-view`).
+pub const MAX_SYMLINK_DEPTH: u32 = 40u32
+
+/// Maximum path buffer size in bytes during symlink expansion.
+pub const MAX_PATH_LEN: u64 = 4096u64
+
+/// Maximum path-resolution loop iterations (hard safety cap against adversarial graphs).
+priv const MAX_RESOLVE_STEPS: u32 = 1000u32
+
+/// Zero-allocation read-only view over an in-memory ext4/ext3/ext2 filesystem image.
+@derive(Copy)
+pub struct Ext4View {
+    pub superblock: Superblock
+    priv image: [u8]
+}
+
+/// Parse and validate an ext4/ext3/ext2 image from `image: [u8]` with **0 heap allocations**.
+///
+/// Validates the primary superblock (`1024..2048`, including `METADATA_CSUM` CRC32C when enabled)
+/// and every block group descriptor (`0..num_block_groups`, including per-group CRC32C checksums).
+pub fn Ext4View.parse(image: [u8]) -> Ext4View from { image } fails { Ext4Error } {
+    let sb: Superblock = Superblock.parse_from_image(image)?
+    let g: u32 = 0u32
+    while g < sb.num_block_groups {
+        let _ = BlockGroupDesc.parse(sb, image, g)?
+        g += 1u32
+    }
+    Ext4View { superblock: sb, image }
+}
+
+/// Raw backing image byte slice.
+@inline(always)
+pub fn Ext4View.raw_bytes(v: Ext4View) -> [u8] from { v } {
+    v.image
+}
+
+/// Read and validate block group descriptor `group_index`.
+@inline(always)
+pub fn Ext4View.block_group(v: Ext4View, group_index: u32) -> BlockGroupDesc fails { Ext4Error } {
+    BlockGroupDesc.parse(v.superblock, v.image, group_index)?
+}
+
+/// Read a zero-copy raw block slice for physical block `block_num` (`!= 0`, `< blocks_count`).
+@inline(always)
+pub fn Ext4View.read_block_slice(v: Ext4View, block_num: u64) -> [u8] from { v } fails { Ext4Error } {
+    let start: u64 = validate_fs_block(v.superblock, v.image, block_num)?
+    v.image[start..start + v.superblock.block_size.to_u64()]
+}
+
+/// Read and validate inode `inode_num` (1-based) with CRC32C verification when `METADATA_CSUM` is set.
+pub fn Ext4View.read_inode(v: Ext4View, inode_num: u32) -> InodeView fails { Ext4Error } {
+    let sb: Superblock = v.superblock
+    if inode_num == 0u32 || (sb.inodes_count > 0u32 && inode_num > sb.inodes_count) {
+        fail .InvalidInodeNumber { inode: inode_num }
+    }
+    let idx0: u32 = inode_num - 1u32
+    let group_idx: u32 = idx0 / sb.inodes_per_group
+    let offset_idx: u32 = idx0 % sb.inodes_per_group
+    let bgd: BlockGroupDesc = BlockGroupDesc.parse(sb, v.image, group_idx)?
+
+    let bs: u64 = sb.block_size.to_u64()
+    let isz: u64 = sb.inode_size.to_u64()
+    let table_byte: u64 = checked_mul_u64(bgd.inode_table, bs)?
+    let rel_byte: u64 = checked_mul_u64(offset_idx.to_u64(), isz)?
+    let start: u64 = checked_add_u64(table_byte, rel_byte)?
+    let end: u64 = checked_add_u64(start, isz)?
+
+    if start < SUPERBLOCK_OFFSET || end > v.image.len() {
+        fail .InodeOutOfBounds { inode: inode_num }
+    }
+    let last_block: u64 = (end - 1u64) / bs
+    if last_block >= sb.blocks_count {
+        fail .InodeOutOfBounds { inode: inode_num }
+    }
+    InodeView.parse(sb, inode_num, v.image[start..end])?
+}
+
+/// Read the root directory inode (inode `2`).
+@inline(always)
+pub fn Ext4View.read_root_inode(v: Ext4View) -> InodeView fails { Ext4Error } {
+    v.read_inode(EXT4_ROOT_INODE)?
+}
+
+/// Open a zero-allocation `DirEntryIter` over directory inode `dir_inode`.
+@inline(always)
+pub fn Ext4View.read_dir(v: Ext4View, dir_inode: InodeView) -> DirEntryIter from { v } fails { Ext4Error } {
+    DirEntryIter.new(v.superblock, v.image, dir_inode)?
+}
+
+/// Open a zero-allocation `ExtentIter` over an extent-based inode.
+@inline(always)
+pub fn Ext4View.extents(v: Ext4View, ino: InodeView) -> ExtentIter from { v } fails { Ext4Error } {
+    ExtentIter.new(v.superblock, v.image, ino)?
+}
+
+/// Resolve logical block `logical_block` of `ino` via extent tree or legacy block map.
+@inline(always)
+pub fn Ext4View.map_block(v: Ext4View, ino: InodeView, logical_block: u32) -> BlockMapping fails { Ext4Error } {
+    map_file_block(v.superblock, v.image, ino, logical_block)?
+}
+
+/// Look up a single child entry by raw byte `name` inside directory inode `dir_inode`.
+pub fn Ext4View.lookup_child(
+    v: Ext4View,
+    dir_inode: InodeView,
+    name: [u8],
+) -> Option<DirEntryView> from { v } fails { Ext4Error } {
+    let it: DirEntryIter = v.read_dir(dir_inode)?
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if slice_eq(entry.name, name) {
+            let nstart: u64 = entry.name_offset
+            let nlen: u64 = entry.name_len.to_u64()
+            return .Some(DirEntryView {
+                inode: entry.inode,
+                rec_len: entry.rec_len,
+                name_len: entry.name_len,
+                file_type_raw: entry.file_type_raw,
+                file_type: entry.file_type,
+                name_offset: nstart,
+                name: v.image[nstart..nstart + nlen],
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation File & Symlink Reading
+// ---------------------------------------------------------------------------
+
+/// Internal block-backed data reader shared by regular files and block symlinks.
+priv fn read_inode_data_range_into(
+    v: Ext4View,
+    ino: InodeView,
+    file_offset: u64,
+    mut out: [u8],
+) -> u64 fails { Ext4Error } {
+    if ino.is_encrypted() {
+        fail .Encrypted { inode: ino.inode_num }
+    }
+    if ino.has_inline_data() {
+        fail .InlineDataUnsupported { inode: ino.inode_num }
+    }
+    if out.len() == 0u64 || file_offset >= ino.size {
+        return 0u64
+    }
+    let avail: u64 = ino.size - file_offset
+    let to_read: u64 = if out.len() < avail { out.len() } else { avail }
+
+    let bs: u64 = v.superblock.block_size.to_u64()
+    let written: u64 = 0u64
+    let cur_pos: u64 = file_offset
+
+    while written < to_read {
+        let lblk_u64: u64 = cur_pos / bs
+        if lblk_u64 > std.u32.MAX.to_u64() {
+            fail .IntegerOverflow
+        }
+        let off_in_blk: u64 = cur_pos % bs
+        let rem: u64 = to_read - written
+        let mapping: BlockMapping = map_file_block(v.superblock, v.image, ino, lblk_u64.to_u32())?
+
+        match mapping {
+            .Hole { count } | .Unwritten { count, .. } => {
+                let run_bytes: u64 = checked_mul_u64(count.to_u64(), bs)? - off_in_blk
+                let chunk: u64 = if rem < run_bytes { rem } else { run_bytes }
+                fill_bytes_zero(mut out, written, chunk)
+                written += chunk
+                cur_pos += chunk
+            }
+            .Mapped { phys_block, count } => {
+                let first_start: u64 = validate_fs_block(v.superblock, v.image, phys_block)?
+                let run_total: u64 = checked_mul_u64(count.to_u64(), bs)?
+                let run_end: u64 = checked_add_u64(first_start, run_total)?
+                if run_end > v.image.len() {
+                    fail .BlockOutOfBounds { block: phys_block + count.to_u64() - 1u64 }
+                }
+                let run_avail: u64 = run_total - off_in_blk
+                let chunk: u64 = if rem < run_avail { rem } else { run_avail }
+                copy_bytes_into(mut out, written, v.image, first_start + off_in_blk, chunk)
+                written += chunk
+                cur_pos += chunk
+            }
+        }
+    }
+    written
+}
+
+/// Zero-allocation streaming read of a regular file starting at `file_offset` into `out`.
+///
+/// Sparse holes and unwritten extents are filled with `0u8`. Returns the number of bytes
+/// copied into `out` (`0` at EOF).
+pub fn Ext4View.read_file_range_into(
+    v: Ext4View,
+    ino: InodeView,
+    file_offset: u64,
+    mut out: [u8],
+) -> u64 fails { Ext4Error } {
+    if ino.file_type.is_dir() {
+        fail .IsADirectory
+    }
+    if !ino.file_type.is_regular() {
+        fail .NotARegularFile
+    }
+    read_inode_data_range_into(v, ino, file_offset, mut out)?
+}
+
+/// Zero-allocation read of an entire regular file into `out` (returning `ino.size`).
+///
+/// Fails with `Ext4Error.BufferTooSmall` if `out.len() < ino.size`. Sparse holes and
+/// unwritten extents are filled with zeros.
+pub fn Ext4View.read_file_into(v: Ext4View, ino: InodeView, mut out: [u8]) -> u64 fails { Ext4Error } {
+    if ino.file_type.is_dir() {
+        fail .IsADirectory
+    }
+    if !ino.file_type.is_regular() {
+        fail .NotARegularFile
+    }
+    if out.len() < ino.size {
+        fail .BufferTooSmall { needed: ino.size, available: out.len() }
+    }
+    if ino.size == 0u64 {
+        return 0u64
+    }
+    read_inode_data_range_into(v, ino, 0u64, mut out)?
+}
+
+/// Zero-allocation read of a symlink target (fast inline or block-backed) into `out`.
+///
+/// Returns the target byte length (`ino.size`). Rejects empty targets or embedded NUL bytes.
+pub fn Ext4View.read_symlink_into(v: Ext4View, ino: InodeView, mut out: [u8]) -> u64 fails { Ext4Error } {
+    if !ino.file_type.is_symlink() {
+        fail .NotASymlink
+    }
+    if ino.size == 0u64 {
+        fail .InvalidSymlinkTarget
+    }
+    if out.len() < ino.size {
+        fail .BufferTooSmall { needed: ino.size, available: out.len() }
+    }
+    let len: u64 = ino.size
+    if ino.is_fast_symlink() {
+        let i: u64 = 0u64
+        while i < len {
+            let b: u8 = ino.i_block[i]
+            if b == 0u8 {
+                fail .InvalidSymlinkTarget
+            }
+            out[i] = b
+            i += 1u64
+        }
+        return len
+    }
+    let got: u64 = read_inode_data_range_into(v, ino, 0u64, mut out)?
+    if got != len {
+        fail .InvalidSymlinkTarget
+    }
+    let j: u64 = 0u64
+    while j < len {
+        if out[j] == 0u8 {
+            fail .InvalidSymlinkTarget
+        }
+        j += 1u64
+    }
+    len
+}
+
+/// Convenience allocating wrapper returning the full contents of a regular file as `Vec<u8>`.
+pub fn Ext4View.read_file(v: Ext4View, ino: InodeView) -> Vec<u8> fails { Ext4Error } {
+    if ino.file_type.is_dir() {
+        fail .IsADirectory
+    }
+    if !ino.file_type.is_regular() {
+        fail .NotARegularFile
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(ino.size)
+    if ino.size > 0u64 {
+        let _ = v.read_file_into(ino, mut buf.slice_mut(0u64, ino.size))?
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Convenience allocating wrapper returning a symlink target as `Vec<u8>`.
+pub fn Ext4View.read_symlink(v: Ext4View, ino: InodeView) -> Vec<u8> fails { Ext4Error } {
+    if !ino.file_type.is_symlink() {
+        fail .NotASymlink
+    }
+    if ino.size == 0u64 {
+        fail .InvalidSymlinkTarget
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(ino.size)
+    let _ = v.read_symlink_into(ino, mut buf.slice_mut(0u64, ino.size))?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Path Resolution (`.` / `..` / Symlinks up to 40 Hops)
+// ---------------------------------------------------------------------------
+
+/// Slower stack-buffered path resolver invoked only when a symlink is encountered.
+priv fn resolve_path_with_symlinks(
+    v: Ext4View,
+    start_dir: InodeView,
+    first_symlink: InodeView,
+    remaining_tail: [u8],
+    follow_final: bool,
+) -> InodeView fails { Ext4Error } {
+    // Active path buffer (current remainder to traverse) + temporary symlink target buffer.
+    let work: [u8; 4096] = [0u8; 4096]
+    let tmp: [u8; 4096] = [0u8; 4096]
+
+    let sym_len: u64 = v.read_symlink_into(first_symlink, mut tmp)?
+    let tail_len: u64 = remaining_tail.len()
+    let has_tail: bool = tail_len > 0u64
+    let need_sep: u64 = if has_tail && tmp[sym_len - 1u64] != 0x2Fu8 { 1u64 } else { 0u64 }
+    let init_len: u64 = sym_len + need_sep + tail_len
+    if init_len > MAX_PATH_LEN {
+        fail .PathTooLong
+    }
+    copy_bytes_into(mut work, 0u64, tmp, 0u64, sym_len)
+    if need_sep == 1u64 {
+        work[sym_len] = 0x2Fu8
+    }
+    if has_tail {
+        copy_bytes_into(mut work, sym_len + need_sep, remaining_tail, 0u64, tail_len)
+    }
+
+    let cur_ino: InodeView = start_dir
+    let pos: u64 = 0u64
+    let end: u64 = init_len
+    let symlinks_followed: u32 = 1u32
+    let steps: u32 = 0u32
+
+    if end > 0u64 && work[0u64] == 0x2Fu8 {
+        cur_ino = v.read_root_inode()?
+    }
+
+    while pos < end {
+        steps += 1u32
+        if steps > MAX_RESOLVE_STEPS {
+            fail .PathTooLong
+        }
+
+        while pos < end && work[pos] == 0x2Fu8 {
+            pos += 1u64
+        }
+        if pos >= end {
+            if !cur_ino.file_type.is_dir() {
+                fail .NotADirectory
+            }
+            break
+        }
+
+        let comp_start: u64 = pos
+        while pos < end && work[pos] != 0x2Fu8 {
+            pos += 1u64
+        }
+        let comp_end: u64 = pos
+
+        // Check whether any non-slash component remains after this one.
+        let scan: u64 = comp_end
+        let saw_trailing_slash: bool = scan < end && work[scan] == 0x2Fu8
+        while scan < end && work[scan] == 0x2Fu8 {
+            scan += 1u64
+        }
+        let is_last: bool = scan >= end
+
+        if !cur_ino.file_type.is_dir() {
+            fail .NotADirectory
+        }
+
+        let .Some(entry) = v.lookup_child(cur_ino, work[comp_start..comp_end])? else {
+            fail .NotFound
+        }
+        let child: InodeView = v.read_inode(entry.inode)?
+
+        let should_follow: bool = child.file_type.is_symlink() && (follow_final || !is_last || saw_trailing_slash)
+        if should_follow {
+            symlinks_followed += 1u32
+            if symlinks_followed > MAX_SYMLINK_DEPTH {
+                fail .TooManySymlinks
+            }
+            let tlen: u64 = v.read_symlink_into(child, mut tmp)?
+            let rem_len: u64 = end - scan
+            let sep: u64 = if rem_len > 0u64 && tmp[tlen - 1u64] != 0x2Fu8 { 1u64 } else { 0u64 }
+            let trailing_dir_slash: u64 = if rem_len == 0u64 && saw_trailing_slash && tmp[tlen - 1u64] != 0x2Fu8 {
+                1u64
+            } else {
+                0u64
+            }
+            let new_len: u64 = tlen + sep + rem_len + trailing_dir_slash
+            if new_len > MAX_PATH_LEN {
+                fail .PathTooLong
+            }
+            // Shift remainder to make room without overlapping corruption: copy tail into tmp[tlen..].
+            if rem_len > 0u64 {
+                if tlen + sep + rem_len <= MAX_PATH_LEN {
+                    // Safe right-to-left shift if moving right, or via direct copy into tmp tail.
+                    if tlen + sep > scan {
+                        let k: u64 = rem_len
+                        while k > 0u64 {
+                            k -= 1u64
+                            work[tlen + sep + k] = work[scan + k]
+                        }
+                    } else {
+                        let k: u64 = 0u64
+                        while k < rem_len {
+                            work[tlen + sep + k] = work[scan + k]
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            copy_bytes_into(mut work, 0u64, tmp, 0u64, tlen)
+            if sep == 1u64 {
+                work[tlen] = 0x2Fu8
+            }
+            if trailing_dir_slash == 1u64 {
+                work[tlen] = 0x2Fu8
+            }
+            pos = 0u64
+            end = new_len
+            if end > 0u64 && work[0u64] == 0x2Fu8 {
+                cur_ino = v.read_root_inode()?
+            }
+        } else {
+            cur_ino = child
+            if is_last && saw_trailing_slash && !cur_ino.file_type.is_dir() {
+                fail .NotADirectory
+            }
+        }
+    }
+
+    cur_ino
+}
+
+/// Core zero-allocation path lookup (`follow_final = true` follows trailing symlinks,
+/// `false` behaves like `lstat` / `symlink_metadata`).
+priv fn lookup_path_impl(v: Ext4View, path: [u8], follow_final: bool) -> InodeView fails { Ext4Error } {
+    let n: u64 = path.len()
+    if n == 0u64 || path[0u64] != 0x2Fu8 {
+        fail .NotAbsolute
+    }
+    if n > MAX_PATH_LEN {
+        fail .PathTooLong
+    }
+
+    let cur_ino: InodeView = v.read_root_inode()?
+    let pos: u64 = 0u64
+
+    while pos < n {
+        while pos < n && path[pos] == 0x2Fu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            if !cur_ino.file_type.is_dir() {
+                fail .NotADirectory
+            }
+            break
+        }
+
+        let comp_start: u64 = pos
+        while pos < n && path[pos] != 0x2Fu8 {
+            pos += 1u64
+        }
+        let comp_end: u64 = pos
+
+        let scan: u64 = comp_end
+        let saw_trailing_slash: bool = scan < n && path[scan] == 0x2Fu8
+        while scan < n && path[scan] == 0x2Fu8 {
+            scan += 1u64
+        }
+        let is_last: bool = scan >= n
+
+        if !cur_ino.file_type.is_dir() {
+            fail .NotADirectory
+        }
+
+        let .Some(entry) = v.lookup_child(cur_ino, path[comp_start..comp_end])? else {
+            fail .NotFound
+        }
+        let child: InodeView = v.read_inode(entry.inode)?
+
+        if child.file_type.is_symlink() && (follow_final || !is_last || saw_trailing_slash) {
+            let tail: [u8] = if scan < n {
+                path[scan..n]
+            } else if saw_trailing_slash {
+                path[comp_end..comp_end + 1u64]
+            } else {
+                path[n..n]
+            }
+            return resolve_path_with_symlinks(v, cur_ino, child, tail, follow_final)?
+        }
+
+        cur_ino = child
+        if is_last && saw_trailing_slash && !cur_ino.file_type.is_dir() {
+            fail .NotADirectory
+        }
+    }
+
+    cur_ino
+}
+
+/// Zero-allocation lookup of an absolute path (bytes), following all symlinks (up to 40 hops).
+@inline(always)
+pub fn Ext4View.lookup_path(v: Ext4View, path: [u8]) -> InodeView fails { Ext4Error } {
+    lookup_path_impl(v, path, true)?
+}
+
+/// Zero-allocation lookup of an absolute path (bytes), without following a symlink in the final component.
+@inline(always)
+pub fn Ext4View.lookup_path_nofollow(v: Ext4View, path: [u8]) -> InodeView fails { Ext4Error } {
+    lookup_path_impl(v, path, false)?
+}
+
+/// Zero-allocation lookup of an absolute path string (`str`), following all symlinks.
+@inline(always)
+pub fn Ext4View.lookup_path_str(v: Ext4View, path: str) -> InodeView fails { Ext4Error } {
+    let pb: [u8] = path
+    lookup_path_impl(v, pb, true)?
+}
+
+/// Zero-allocation lookup of an absolute path string (`str`), without following a final symlink.
+@inline(always)
+pub fn Ext4View.lookup_path_str_nofollow(v: Ext4View, path: str) -> InodeView fails { Ext4Error } {
+    let pb: [u8] = path
+    lookup_path_impl(v, pb, false)?
+}
