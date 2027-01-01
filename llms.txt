@@ -1,0 +1,30 @@
+# ext4-image (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Linux ext4 filesystem image codec: superblock, 64-bit BGDs/inodes, extent trees (depth 0-5), sparse/unwritten extents, CRC32C METADATA_CSUM & Ext4ImageBuilder
+
+- Version: v0.1.0
+- Package name: ext4_image
+- Install: `blood pkg add github:Blood-Libs/ext4-image@v0.1.0 --name ext4_image`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/ext4-image
+- Docs: https://blood-libs.github.io/ext4-image/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.192 ms vs Rust 0.905 ms (4.72x Rust/Blood)
+- WASM32: Blood 0.196 ms vs Rust 0.947 ms
+- Native ELF: Blood 163.6 KiB vs Rust 371.9 KiB (-56%)
+- Peak RSS: Blood 2116 KiB vs Rust 2428 KiB (-13%)
+
+## Modules (9 source files, 5172 LOC, 24 pub fn)
+- `crc32c.blood` (136 LOC, 2 pub fn, 3 pub types)
+- `dir.blood` (270 LOC, 2 pub fn, 5 pub types)
+- `error.blood` (206 LOC, 9 pub fn, 1 pub types)
+- `extent.blood` (593 LOC, 7 pub fn, 10 pub types)
+- `group.blood` (162 LOC, 2 pub fn, 5 pub types)
+- `inode.blood` (387 LOC, 2 pub fn, 31 pub types)
+- `superblock.blood` (379 LOC, 0 pub fn, 47 pub types)
+- `view.blood` (540 LOC, 0 pub fn, 3 pub types)
+- `writer.blood` (1461 LOC, 0 pub fn, 3 pub types)
