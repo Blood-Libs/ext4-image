@@ -1,8 +1,18 @@
 # `ext4_image` (`Blood-Libs/ext4-image`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ext4-image@v0.1.0 --name ext4_image` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ext4-image/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ext4-image/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ext4-image@v0.1.0 --name ext4_image`
+> **Docs & Benchmarks:** [blood-libs.github.io/ext4-image/](https://blood-libs.github.io/ext4-image/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.192 ms | 0.905 ms | **Blood 4.72× faster** |
+| WASM32 `Oz` gz | 9.4 KiB | 35.5 KiB | -74% |
+| Native ELF / RSS | 163.6 KiB / 2116 KiB | 371.9 KiB / 2428 KiB | -56% ELF |
+| LLVM Tests | 18/18 passed (0.71s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) zero-allocation Linux **ext4 / ext3 / ext2** filesystem image codec:
 read-only zero-copy view over `[u8]`, full Castagnoli CRC32C (`0x82F63B78`) `METADATA_CSUM`
